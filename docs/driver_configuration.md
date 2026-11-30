@@ -273,9 +273,25 @@ initializes its children. A second call replaces the first.
 A host-field grid and a parent grid are treated alike from there on:
 
 - A **multi-tile grid** (a cubed sphere) takes the host-block path: each PET's single DE,
-  with the grid's own CORNER-stagger cell corners, is the core's whole local grid. This
-  needs exactly one DE per PET and a DE that owns a closed corner ring, i.e. one DE per
-  tile; `output.enabled` and `local_time.enabled` are refused on it.
+  with the grid's own CORNER-stagger cell corners, is the core's whole local grid;
+  `output.enabled` and `local_time.enabled` are refused on it.
+  - **Supported layouts**: any per-tile decomposition (`regDecompPTile`) with exactly one
+    DE per PET (tested at 1 x 1, 1 x 2 and 2 x 2 DEs per tile on 6, 12 and 24 PETs). A
+    PET that holds no DE, or more than one, is refused.
+  - **Where the corners come from**: the grid must carry the CORNER stagger with ESMF's
+    default padding, which is what `ESMF_GridCreateCubedSphere` and
+    `ESMF_GridCreateMosaic` produce. ESMF pads that stagger on a tile's upper edges only,
+    so a DE owns its whole `(nx+1) x (ny+1)` corner ring only when it reaches both upper
+    edges of its tile. Every other DE is missing its last corner row, its last corner
+    column, or both; the cap fetches them from the neighbouring DEs with one ESMF halo of
+    the corner coordinates during realize. Each PET logs
+    `[CapGrid] corner ring: <a> corners owned, <b> from neighbouring DEs`.
+  - **Results do not depend on the layout**: a cell's regridding weights follow from its
+    own corners and the whole source grid, so the exports are bit for bit the same with
+    one or several DEs per tile (`tests/nuopc_coupling`, scenarios 5b and 5e to 5g).
+  - **Failures are collective**: when the grid is rejected on one PET (no DE, no CORNER
+    stagger, a corner no DE owns), every PET returns the error. The PETs concerned log
+    their own reason and the others `[CapGrid] <n> PET(s) rejected the parent grid`.
 - Clock is provided by framework (cap skips clock creation)
 - **Single-tile grids**: if the host associates an `ESMF_Grid` or `ESMF_Mesh` with
   the component, the cap extracts its global coordinates across PETs and builds the

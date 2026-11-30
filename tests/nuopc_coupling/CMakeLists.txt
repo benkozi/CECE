@@ -152,7 +152,8 @@ set_tests_properties(
 # Integration test: sink-received exports == standalone output (np1/np2),
 # unconnected exports pruned at realization, and the host-designated geometry
 # cases (CECE_SetHostGeometry: uniform host grid at np1/np2, a six-tile cubed
-# sphere at np6 launched oversubscribed, and two negative cases). Gated on the
+# sphere at np6, np12 and np24 launched oversubscribed with the exports compared
+# point by point, and two negative cases). Gated on the
 # CEDS fixture like the driver parity tests.
 # -----------------------------------------------------------------------
 if(EXISTS "${PROJECT_SOURCE_DIR}/data/OC-em-anthro_CMIP_CEDS_2023.nc")
@@ -166,13 +167,15 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/data/OC-em-anthro_CMIP_CEDS_2023.nc")
       $<TARGET_FILE:cece_standalone_driver> --config
       ${PROJECT_SOURCE_DIR}/examples/cece_config_ceds_oc_small_coupled.yaml --dictionary
       ${CMAKE_CURRENT_SOURCE_DIR}/test_field_dictionary.yaml --comparator $<TARGET_FILE:nccmp_var>
-      --var oc --workdir ${CMAKE_BINARY_DIR}/_coupling_workdir
+      --block-compare $<TARGET_FILE:test_cap_corner_ring> --var oc --workdir
+      ${CMAKE_BINARY_DIR}/_coupling_workdir
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   set_tests_properties(
     test_nuopc_field_coupling
     PROPERTIES
-      DEPENDS "cece_nuopc_coupling_test;cece_nuopc_app;cece_standalone_driver;nccmp_var"
+      DEPENDS
+        "cece_nuopc_coupling_test;cece_nuopc_app;cece_standalone_driver;nccmp_var;test_cap_corner_ring"
       ENVIRONMENT
         "FI_PROVIDER=tcp;I_MPI_FABRICS=shm;OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
       TIMEOUT 900
