@@ -41,7 +41,7 @@ module cece_sink_mod
   public :: CECE_SINK_SetServices
   public :: sink_begin_fields, sink_add_import_field, sink_end_fields
   public :: sink_set_vertical_layers, sink_set_output_dir
-  public :: sink_has_fields, sink_set_write
+  public :: sink_has_fields, sink_set_write, sink_set_dump
 
   !> @brief Number of import fields the sink advertises (set by the app).
   integer, save :: g_nfields = 0
@@ -65,6 +65,14 @@ module cece_sink_mod
   !> @brief When false the sink receives its imports but writes no files (a
   !> multi-tile host grid has no single global file to compare against).
   logical, save :: g_write = .true.
+
+  !> @brief When true every Advance also writes this PET's block of each import
+  !> to sink_<name>_<step>_pet<p>.bin: six integers (tile, i0, j0, nx, ny, nz:
+  !> the tile, the block's first index in the DistGrid and its extents), then
+  !> the nx x ny x nz values. It is the only output a multi-tile grid allows,
+  !> and it lets two runs with different decompositions be compared point by
+  !> point (test_cap_corner_ring --compare).
+  logical, save :: g_dump = .false.
 
   !> @brief Monotonic Advance counter, used to name the per-step output file.
   integer, save :: g_step = 0
@@ -284,6 +292,70 @@ contains
   end subroutine RealizeAccepted
 
   !> @brief Write every connected import field to this step's sink file.
+  !> @brief Turn the per-PET block dump on or off (default off).
+  subroutine sink_set_dump(enable)
+    logical, intent(in) :: enable
+    g_dump = enable
+  end subroutine sink_set_dump
+
+  !> @brief Write this PET's block of a rank-3 import (see g_dump).
+  subroutine dump_block(field, name, rc)
+    type(ESMF_Field), intent(in) :: field
+    character(len=*), intent(in) :: name
+    integer, intent(out) :: rc
+
+    type(ESMF_Grid) :: grid
+    type(ESMF_DistGrid) :: distgrid
+    type(ESMF_VM) :: vm
+    real(ESMF_KIND_R8), pointer :: p(:, :, :)
+    integer, allocatable :: min_pde(:, :)
+    integer :: local_de_to_de(1), de_count, tile, local_pet, unit, ios
+    character(len=ESMF_MAXSTR) :: fname
+
+    rc = ESMF_SUCCESS
+    nullify(p)
+    call ESMF_FieldGet(field, grid=grid, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_FieldGet(field, localDe=0, farrayPtr=p, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_GridGet(grid, distgrid=distgrid, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_GridGet(grid, localDE=0, tile=tile, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_DistGridGet(distgrid, deCount=de_count, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    allocate(min_pde(2, de_count))
+    call ESMF_DistGridGet(distgrid, minIndexPDe=min_pde, localDeToDeMap=local_de_to_de, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_VMGetCurrent(vm, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    call ESMF_VMGet(vm, localPet=local_pet, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+
+    write(fname, '(A,A,A,A,I0,A,I0,A)') trim(g_outdir), '/sink_', trim(name), '_', g_step, &
+      '_pet', local_pet, '.bin'
+    open(newunit=unit, file=trim(fname), access="stream", form="unformatted", &
+      status="replace", action="write", iostat=ios)
+    if (ios /= 0) then
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
+        msg='[Sink] cannot write the block dump '//trim(fname), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return  ! bail out
+    end if
+    write(unit) tile, min_pde(1, local_de_to_de(1) + 1), min_pde(2, local_de_to_de(1) + 1), &
+      size(p, 1), size(p, 2), size(p, 3)
+    write(unit) p
+    close(unit)
+  end subroutine dump_block
+
   subroutine Advance(gcomp, rc)
     type(ESMF_GridComp) :: gcomp
     integer, intent(out) :: rc
@@ -325,6 +397,10 @@ contains
           line=__LINE__, file=__FILE__)) return  ! bail out
         call ESMF_LogWrite('[Sink] import '//trim(g_names(i))// &
           ' ShareStatusField='//trim(share_status), ESMF_LOGMSG_INFO)
+      end if
+      if (g_dump) then
+        call dump_block(field, trim(g_names(i)), rc)
+        if (rc /= ESMF_SUCCESS) return  ! bail out
       end if
       if (.not. g_write) cycle
 

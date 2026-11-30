@@ -561,7 +561,8 @@ program test_coupling_app
   use coupling_driver_mod, only: coupling_driver_SS, set_coupling_config, &
     set_coupling_dictionary, set_coupling_sinkdir, set_coupling_sink_skip, &
     set_coupling_metsource, set_coupling_hostgeom
-  use cece_sink_mod, only: sink_set_write
+  use cece_sink_mod, only: sink_set_write, sink_set_dump
+  use cece_met_source_mod, only: met_source_set_hostgeom_decomp
 
   implicit none
 
@@ -571,7 +572,8 @@ program test_coupling_app
   character(len=512) :: config_file, dict_file, sink_dir, sink_skip
   logical :: have_config, have_dict, metsource
   character(len=16) :: hostgeom
-  logical :: cece_first, hostgeom_twice, attach_grid, sink_write
+  logical :: cece_first, hostgeom_twice, attach_grid, sink_write, sink_dump
+  integer :: hostgeom_decomp(2), x_at, ios
 
   config_file = ""
   dict_file = ""
@@ -583,6 +585,8 @@ program test_coupling_app
   hostgeom_twice = .false.
   attach_grid = .false.
   sink_write = .true.
+  sink_dump = .false.
+  hostgeom_decomp = 1
 
   nargs = command_argument_count()
   i = 1
@@ -623,6 +627,21 @@ program test_coupling_app
     else if (trim(arg) == "--sink-nowrite") then
       sink_write = .false.
       i = i + 1
+    else if (trim(arg) == "--sink-dump") then
+      sink_dump = .true.
+      i = i + 1
+    else if (trim(arg) == "--hostgeom-decomp") then
+      ! <a>x<b>: DEs per tile of the cubed host grid along i and j.
+      call get_command_argument(i + 1, nextarg)
+      x_at = index(nextarg, "x")
+      ios = 1
+      if (x_at > 1) read(nextarg(1:x_at - 1), *, iostat=ios) hostgeom_decomp(1)
+      if (ios == 0) read(nextarg(x_at + 1:), *, iostat=ios) hostgeom_decomp(2)
+      if (ios /= 0 .or. any(hostgeom_decomp < 1)) then
+        write(*,'(A)') "ERROR: --hostgeom-decomp takes <a>x<b>, two positive integers"
+        call exit(2)
+      end if
+      i = i + 2
     else
       i = i + 1
     end if
@@ -666,6 +685,8 @@ program test_coupling_app
   call set_coupling_metsource(metsource)
   call set_coupling_hostgeom(trim(hostgeom), cece_first, hostgeom_twice, attach_grid)
   call sink_set_write(sink_write)
+  call sink_set_dump(sink_dump)
+  call met_source_set_hostgeom_decomp(hostgeom_decomp(1), hostgeom_decomp(2))
 
   write(*,'(A,A)') "INFO: [couplingApp] config:     ", trim(config_file)
   write(*,'(A,A)') "INFO: [couplingApp] dictionary: ", trim(dict_file)

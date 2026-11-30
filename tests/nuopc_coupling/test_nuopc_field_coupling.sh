@@ -46,6 +46,7 @@ CXX_DRIVER=""
 CONFIG_TEMPLATE=""
 DICTIONARY=""
 COMPARATOR_BIN=""
+BLOCK_COMPARE=""
 VAR=""
 WORKDIR=""
 
@@ -58,6 +59,7 @@ while [ $# -gt 0 ]; do
         --dictionary) DICTIONARY="$2"; shift 2 ;;
         --comparator) COMPARATOR_BIN="$2"; shift 2 ;;
         --var)        VAR="$2"; shift 2 ;;
+        --block-compare) BLOCK_COMPARE="$2"; shift 2 ;;
         --workdir)    WORKDIR="$2"; shift 2 ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 2 ;;
     esac
@@ -80,6 +82,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 [ -f "$CONFIG_TEMPLATE" ]   || fail "config template not found: $CONFIG_TEMPLATE"
 [ -f "$DICTIONARY" ]        || fail "dictionary not found: $DICTIONARY"
 [ -f "$COMPARATOR_BIN" ]    || fail "comparator source not found: $COMPARATOR_BIN"
+[ -x "$BLOCK_COMPARE" ]     || fail "--block-compare (test_cap_corner_ring) not found or not executable: $BLOCK_COMPARE"
 
 echo "========================================================================"
 echo " NUOPC field-coupling checks:"
@@ -89,7 +92,8 @@ echo "  - configured-but-unconnected export is pruned at realization"
 echo "  - host-provided import advertised, realized, copied (np1)"
 echo "  - standalone NUOPC app fails without a host dictionary (negative)"
 echo "  - standalone NUOPC app with dictionary == uncoupled output"
-echo "  - host-designated geometry: uniform (np1, np2), six tiles (np6),"
+echo "  - host-designated geometry: uniform (np1, np2), six tiles with 1x1, 1x2"
+echo "    and 2x2 DEs per tile (np6, np12, np24; exports equal point by point),"
 echo "    wrong component order and two grid sources (negative)"
 echo " Fixture: $CONFIG_TEMPLATE"
 echo "========================================================================"
@@ -401,8 +405,7 @@ sed '/^output:/,/^[^ #]/ s/^\(\s*enabled:\).*/\1 false/' "$CONFIG_TEMPLATE" > "$
 SAVED_TEMPLATE="$CONFIG_TEMPLATE"
 CONFIG_TEMPLATE="$CUBED_TEMPLATE"
 coupled_sink_file hostgeom_cubed 6 "$WORKDIR/sink_hg_cubed" \
-    --hostgeom cubed --sink-nowrite || exit 1
-CONFIG_TEMPLATE="$SAVED_TEMPLATE"
+    --hostgeom cubed --sink-nowrite --sink-dump || exit 1
 CUBED_DIR="$WORKDIR/app_hostgeom_cubed"
 n_src="$(grep -ls -E "${HOST_LINE} \(tileCount=6, local DE [0-5] of tile [1-6]\)" "$CUBED_DIR"/PET*.ESMF_LogFile | wc -l)"
 [ "$n_src" -eq 6 ] || fail "provenance line on ${n_src} of 6 PETs (cubed host grid)"
@@ -413,6 +416,44 @@ n_shr="$(grep -ls "\[Sink\] import ${VAR} ShareStatusField=shared" "$CUBED_DIR"/
 grep -Rqs "ShareStatusField=not shared" "$CUBED_DIR" \
     && fail "a sink import is not reference-shared on the cubed host grid"
 echo "PASS: host-field grid (six tiles): block path on 6 PETs, exports reference-shared"
+
+# cubed_case <tag> <np> <a>x<b> <cells> <corners>: six tiles with a x b DEs per
+# tile. Only the DEs on a tile's upper edges own their whole corner ring; the
+# cap must close the others with the corner halo (issue 163) and every PET
+# must report its block and at least one must report corners from a neighbour.
+cubed_case() {
+    local tag="$1" np="$2" decomp="$3" cells="$4" corners="$5"
+    coupled_sink_file "$tag" "$np" "$WORKDIR/sink_${tag}" \
+        --hostgeom cubed --hostgeom-decomp "$decomp" --sink-nowrite --sink-dump || exit 1
+    local dir="$WORKDIR/app_${tag}" n
+    n="$(grep -ls -E "\[Cap\] Host grid block: .* \(${cells}\), corners ${corners}" "$dir"/PET*.ESMF_LogFile | wc -l)"
+    [ "$n" -eq "$np" ] || fail "host grid block ${cells} with ${corners} corners on ${n} of ${np} PETs (${tag})"
+    n="$(grep -ls -E "\[CapGrid\] corner ring: [0-9]+ corners owned, [1-9][0-9]* from neighbouring DEs" "$dir"/PET*.ESMF_LogFile | wc -l)"
+    [ "$n" -gt 0 ] || fail "no PET received corners from a neighbouring DE (${tag})"
+    n="$(grep -ls "\[Sink\] import ${VAR} ShareStatusField=shared" "$dir"/PET*.ESMF_LogFile | wc -l)"
+    [ "$n" -eq "$np" ] || fail "sink import '${VAR}' reference-shared on ${n} of ${np} PETs (${tag})"
+}
+
+# 5e, 5f. Several DEs per tile: 1 x 2 on 12 PETs and 2 x 2 on 24.
+echo "--- Scenario 5e: six tiles, 1 x 2 DEs per tile, -np 12"
+cubed_case hostgeom_cubed_1x2 12 1x2 8x4 9x5
+echo "--- Scenario 5f: six tiles, 2 x 2 DEs per tile, -np 24"
+cubed_case hostgeom_cubed_2x2 24 2x2 4x4 5x5
+CONFIG_TEMPLATE="$SAVED_TEMPLATE"
+echo "PASS: host-field grid (six tiles): closed corner rings at 1x2 and 2x2 DEs per tile"
+
+# 5g. The export a cell receives depends on its own corners and on the whole
+#     source, not on the block it sits in: the three decompositions must give
+#     the same bits at every point of every tile.
+echo "--- Scenario 5g: exports equal between 1x1, 1x2 and 2x2 DEs per tile"
+for other in hostgeom_cubed_1x2 hostgeom_cubed_2x2; do
+    ( cd "$WORKDIR" && "$BLOCK_COMPARE" --compare "$WORKDIR/sink_hg_cubed" \
+          "$WORKDIR/sink_${other}" --stem "sink_${VAR}_1" > "$WORKDIR/compare_${other}.log" 2>&1 ) \
+        || { cat "$WORKDIR/compare_${other}.log" >&2; \
+             fail "sink '${VAR}' differs between one DE per tile and ${other}"; }
+    grep -h "corner_ring: .* blocks" "$WORKDIR/compare_${other}.log"
+done
+echo "PASS: exports bit-for-bit equal across the three decompositions"
 
 # 5c. Negative: CECE added before the host. Its realize phase then runs before
 #     the host's, finds the field unrealized, and must say so by name.

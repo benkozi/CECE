@@ -36,7 +36,7 @@ module cece_met_source_mod
   private
 
   public :: CECE_MET_SOURCE_SetServices
-  public :: met_source_set_value, met_source_set_hostgeom
+  public :: met_source_set_value, met_source_set_hostgeom, met_source_set_hostgeom_decomp
   public :: met_source_host_field
 
   !> @brief Standard name, state-item name, and units of the single export.
@@ -58,6 +58,11 @@ module cece_met_source_mod
 
   !> @brief Tile size of the "cubed" host grid and the tracer field's ungridded extents.
   integer, parameter :: g_cubed_tile_size = 8
+
+  !> @brief DEs per tile of the cubed host grid along i and j (run on six times
+  !> their product PETs). 1 x 1 gives every DE its whole corner ring; any other
+  !> layout makes the cap fetch part of it through the corner halo.
+  integer, save :: g_cubed_decomp(2) = 1
   integer, parameter :: g_host_levels = 2
   integer, parameter :: g_host_tracers = 3
 
@@ -90,6 +95,12 @@ contains
     character(len=*), intent(in) :: kind
     g_hostgeom = kind
   end subroutine met_source_set_hostgeom
+
+  !> @brief Set the per-tile decomposition of the cubed host grid.
+  subroutine met_source_set_hostgeom_decomp(de_i, de_j)
+    integer, intent(in) :: de_i, de_j
+    g_cubed_decomp = (/de_i, de_j/)
+  end subroutine met_source_set_hostgeom_decomp
 
   !> @brief SetServices for the met source component.
   subroutine CECE_MET_SOURCE_SetServices(gcomp, rc)
@@ -199,9 +210,10 @@ contains
       line=__LINE__, file=__FILE__)) return  ! bail out
 
     if (trim(g_hostgeom) == "cubed") then
-      ! Six tiles, one DE each (run on six PETs), with the cell corners CECE's
-      ! host-block path needs.
-      reg_decomp = 1
+      ! Six tiles with g_cubed_decomp DEs each (one DE per PET), with the cell
+      ! corners CECE's host-block path needs.
+      reg_decomp(1, :) = g_cubed_decomp(1)
+      reg_decomp(2, :) = g_cubed_decomp(2)
       grid = ESMF_GridCreateCubedSphere(tileSize=g_cubed_tile_size, &
         regDecompPTile=reg_decomp, &
         staggerLocList=(/ESMF_STAGGERLOC_CENTER, ESMF_STAGGERLOC_CORNER/), &

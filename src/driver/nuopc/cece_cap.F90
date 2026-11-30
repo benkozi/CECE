@@ -881,7 +881,7 @@ contains
           line=__LINE__, file=__FILE__)) return  ! bail out
       end if
       if (grid_is_present .and. gx_tile_count > 1) then
-        call cece_cap_extract_local_block(parent_grid, gx_tile_count, gx_tile, gx_i0, gx_j0, &
+        call cece_cap_extract_local_block(parent_grid, vm, gx_tile_count, gx_tile, gx_i0, gx_j0, &
           gx_nx, gx_ny, gx_is_rad, gx_lon, gx_lat, gx_corner_lon, gx_corner_lat, gx_de, gx_rc)
         if (gx_rc /= ESMF_SUCCESS) then
           call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
