@@ -223,3 +223,220 @@ def test_local_weekday_checker_rejects_nan_and_masked_output(tmp_path):
     assert check_with("good", np.full(shape, 1.0)) == 0
     assert check_with("nan", np.full(shape, np.nan)) == 1
     assert check_with("masked", np.ma.masked_all(shape)) == 1
+
+
+# --- scripts/fetch_deps.sh -------------------------------------------------------------------------------
+# The script is run for real, offline: git's url.<base>.insteadOf (given through the environment) points the
+# three GitHub URLs at stand-in repositories, so no test reaches the network and the script has no test hook.
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+FETCH_DEPS = os.path.join(REPO_ROOT, "scripts", "fetch_deps.sh")
+# FetchContent name -> (repository, ref): the script's table.
+FETCH_DEPS_TABLE = {
+    "kokkos": ("https://github.com/kokkos/kokkos.git", "5.1.1"),
+    "kokkos-kernels": ("https://github.com/kokkos/kokkos-kernels.git", "5.1.1"),
+    "ArborX": ("https://github.com/arborx/ArborX.git", "v2.1"),
+}
+_GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+
+
+def _git(*args, cwd=None):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _fetch_deps_env(base):
+    """An environment in which https://github.com/ is the directory `base`."""
+    env = dict(os.environ)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = f"url.file://{base}/.insteadOf"
+    env["GIT_CONFIG_VALUE_0"] = "https://github.com/"
+    return env
+
+
+def _fetch_deps_fixture(tmp_path, submodules=True):
+    """A stand-in checkout holding a copy of the script (and the two submodule files it checks), and one
+    stand-in origin per row of the table with the row's ref as a tag (annotated for kokkos, as upstream's
+    are) one commit behind the branch tip. Returns the script, the checkout, the environment and the
+    tagged commit of each name."""
+    import shutil
+
+    root = tmp_path / "CECE"
+    (root / "scripts").mkdir(parents=True)
+    script = root / "scripts" / "fetch_deps.sh"
+    shutil.copy(FETCH_DEPS, script)
+    if submodules:
+        for path in (
+            "extern/yaml-cpp/CMakeLists.txt",
+            "extern/helm/libs/axis/CMakeLists.txt",
+        ):
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text("# stand-in\n")
+
+    base = tmp_path / "github"
+    commits = {}
+    for name, (url, ref) in FETCH_DEPS_TABLE.items():
+        origin = base / url.removeprefix("https://github.com/")
+        origin.mkdir(parents=True)
+        _git("init", "-q", cwd=origin)
+        (origin / "CMakeLists.txt").write_text(f"# {name} {ref}\n")
+        _git("add", "-A", cwd=origin)
+        _git(*_GIT_ID, "commit", "-q", "-m", f"{name} {ref}", cwd=origin)
+        annotate = ["-a", "-m", ref] if name == "kokkos" else []
+        _git(*_GIT_ID, "tag", *annotate, ref, cwd=origin)
+        commits[name] = _git("rev-parse", "HEAD", cwd=origin)
+        (origin / "later.txt").write_text("after the tag\n")
+        _git("add", "-A", cwd=origin)
+        _git(*_GIT_ID, "commit", "-q", "-m", "after the tag", cwd=origin)
+    return script, root, _fetch_deps_env(base), commits
+
+
+def _run_fetch_deps(script, env, *args):
+    return subprocess.run(
+        ["bash", str(script), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
+def test_fetch_deps_list_prints_the_table_and_fetches_nothing(tmp_path):
+    prefix = tmp_path / "prefix"
+    result = _run_fetch_deps(
+        FETCH_DEPS, dict(os.environ), "--list", "--prefix", str(prefix)
+    )
+    assert result.returncode == 0, result.stderr
+    rows = [line.split() for line in result.stdout.splitlines()]
+    assert rows == [[name, url, ref] for name, (url, ref) in FETCH_DEPS_TABLE.items()]
+    assert not prefix.exists()
+
+
+def test_fetch_deps_table_matches_the_cmake_pins():
+    import re
+
+    declared = {}
+    for path in ("CMakeLists.txt", "extern/helm/libs/axis/CMakeLists.txt"):
+        with open(os.path.join(REPO_ROOT, path)) as handle:
+            text = handle.read()
+        for name, url, tag in re.findall(
+            r"FetchContent_Declare\(\s*(\S+)\s+GIT_REPOSITORY\s+(\S+)\s+GIT_TAG\s+([^\s)]+)",
+            text,
+        ):
+            declared.setdefault(name, set()).add((url, tag))
+    # A pin that moves in CMake fails here until the script's table follows.
+    for name, row in FETCH_DEPS_TABLE.items():
+        assert declared[name] == {row}, name
+
+
+def test_fetch_deps_fetches_each_row_at_its_ref(tmp_path):
+    script, root, env, commits = _fetch_deps_fixture(tmp_path)
+    result = _run_fetch_deps(script, env)
+    assert result.returncode == 0, result.stderr
+
+    deps = root / "deps"  # the default prefix: <repository>/deps
+    for name, commit in commits.items():
+        assert _git("rev-parse", "HEAD", cwd=deps / name) == commit
+        assert _git("rev-parse", "--is-shallow-repository", cwd=deps / name) == "true"
+        assert not (deps / name / "later.txt").exists()
+    assert (deps / "manifest.txt").read_text().splitlines() == [
+        f"{name} {url} {ref} {commits[name]}"
+        for name, (url, ref) in FETCH_DEPS_TABLE.items()
+    ]
+    # Paths relative to the file itself, so the directory can move with the checkout.
+    note = '"fetched by CECE scripts/fetch_deps.sh"'
+    assert [
+        line
+        for line in (deps / "cece-deps.cmake").read_text().splitlines()
+        if not line.startswith("#")
+    ] == [
+        f'set(FETCHCONTENT_SOURCE_DIR_KOKKOS "${{CMAKE_CURRENT_LIST_DIR}}/kokkos" CACHE PATH {note})',
+        f'set(FETCHCONTENT_SOURCE_DIR_KOKKOS-KERNELS "${{CMAKE_CURRENT_LIST_DIR}}/kokkos-kernels" CACHE PATH {note})',
+        f'set(FETCHCONTENT_SOURCE_DIR_ARBORX "${{CMAKE_CURRENT_LIST_DIR}}/ArborX" CACHE PATH {note})',
+    ]
+    # With the default prefix CECE's own CMakeLists.txt reads the file: no argument to pass.
+    assert "-C " not in result.stdout
+    assert "no configure argument" in result.stdout
+
+
+def test_fetch_deps_second_run_needs_no_network(tmp_path):
+    script, root, env, _ = _fetch_deps_fixture(tmp_path)
+    assert _run_fetch_deps(script, env).returncode == 0
+    manifest = (root / "deps" / "manifest.txt").read_text()
+
+    offline = _fetch_deps_env(tmp_path / "unreachable")
+    result = _run_fetch_deps(script, offline)
+    assert result.returncode == 0, result.stderr
+    assert (root / "deps" / "manifest.txt").read_text() == manifest
+
+
+def test_fetch_deps_prefix_prints_the_configure_argument(tmp_path):
+    script, root, env, commits = _fetch_deps_fixture(tmp_path)
+    prefix = tmp_path / "elsewhere"
+    result = _run_fetch_deps(script, env, "--prefix", str(prefix))
+    assert result.returncode == 0, result.stderr
+    assert _git("rev-parse", "HEAD", cwd=prefix / "ArborX") == commits["ArborX"]
+    assert f"-C {prefix.resolve()}/cece-deps.cmake" in result.stdout
+    assert not (root / "deps").exists()
+
+
+def test_fetch_deps_directory_at_another_ref_fails_and_is_kept(tmp_path):
+    script, root, env, commits = _fetch_deps_fixture(tmp_path)
+    assert _run_fetch_deps(script, env).returncode == 0
+    kokkos = root / "deps" / "kokkos"
+    _git(
+        "config", "fetch-deps.ref", "5.0.0", cwd=kokkos
+    )  # as if the table's pin had moved since
+
+    result = _run_fetch_deps(script, env)
+    assert result.returncode != 0
+    assert (
+        str(kokkos) in result.stderr
+        and "5.0.0" in result.stderr
+        and "5.1.1" in result.stderr
+    )
+    assert _git("rev-parse", "HEAD", cwd=kokkos) == commits["kokkos"]
+
+
+def test_fetch_deps_leaves_a_foreign_directory_alone(tmp_path):
+    script, root, env, _ = _fetch_deps_fixture(tmp_path)
+    foreign = root / "deps" / "ArborX"
+    foreign.mkdir(parents=True)
+    (foreign / "mine.txt").write_text("not the script's\n")
+
+    result = _run_fetch_deps(script, env)
+    assert result.returncode != 0
+    assert str(foreign) in result.stderr
+    assert (foreign / "mine.txt").exists()
+    assert not (root / "deps" / "cece-deps.cmake").exists()
+
+
+def test_fetch_deps_failed_fetch_removes_what_it_created(tmp_path):
+    script, root, _, _ = _fetch_deps_fixture(tmp_path)
+    result = _run_fetch_deps(script, _fetch_deps_env(tmp_path / "unreachable"))
+    assert result.returncode != 0
+    assert not (root / "deps" / "kokkos").exists()
+    assert not (root / "deps" / "cece-deps.cmake").exists()
+
+
+def test_fetch_deps_missing_submodule_fails_with_the_command(tmp_path):
+    script, root, env, _ = _fetch_deps_fixture(tmp_path, submodules=False)
+    result = _run_fetch_deps(script, env)
+    assert result.returncode != 0
+    assert "git submodule update --init --recursive" in result.stderr
+    assert not (root / "deps").exists()
+
+
+def test_cmake_reads_the_fetched_sources_before_the_first_lookup():
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    # From the model's own directory (CECE may be a subdirectory of a host model), before Kokkos is looked for.
+    include = text.index('"${CMAKE_CURRENT_SOURCE_DIR}/deps/cece-deps.cmake"')
+    assert include < text.index("find_package(Kokkos")
+    assert 'cece_register_dep("fetched sources"' in text
+    # The default prefix is never committed.
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "deps/manifest.txt"], cwd=REPO_ROOT, check=False
+    )
+    assert ignored.returncode == 0

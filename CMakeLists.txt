@@ -102,6 +102,19 @@ function(cece_register_dep name provider)
   message(STATUS "CECE dependency ${name}: ${provider}")
 endfunction()
 
+# Dependency sources fetched ahead of time by scripts/fetch_deps.sh, for hosts
+# whose software stack lacks Kokkos, Kokkos Kernels and ArborX and whose builds
+# have no network (HPC compute nodes). The file holds one
+# FETCHCONTENT_SOURCE_DIR_<NAME> cache entry per source, so the FetchContent
+# fallbacks below take those directories and download nothing. It is read from
+# this directory (CECE may be a subdirectory of a host model), and an entry that
+# is already in the cache (-C <prefix>/cece-deps.cmake, -D) takes precedence.
+set(_cece_deps_file "${CMAKE_CURRENT_SOURCE_DIR}/deps/cece-deps.cmake")
+if(EXISTS "${_cece_deps_file}")
+  include("${_cece_deps_file}")
+  cece_register_dep("fetched sources" "${CMAKE_CURRENT_SOURCE_DIR}/deps")
+endif()
+
 # Check for OpenMP availability to set generic defaults
 find_package(OpenMP QUIET)
 

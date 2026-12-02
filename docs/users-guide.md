@@ -72,6 +72,34 @@ Example for CPU-only with OpenMP (same as defaults, assuming OpenMP support is d
 cmake .. -DKokkos_ENABLE_SERIAL=ON -DKokkos_ENABLE_OPENMP=ON
 ```
 
+### Building Without a Network (HPC Compute Nodes)
+
+CECE looks for Kokkos, Kokkos Kernels and ArborX with `find_package()` and, when one is missing, downloads it at configure time (`FetchContent`). On a machine whose software stack lacks them and whose builds run where there is no network (a compute node), that download fails. `scripts/fetch_deps.sh` fetches the three as sources beforehand:
+
+```bash
+# On a node with the network (a login node), once per checkout
+git submodule update --init --recursive
+./scripts/fetch_deps.sh
+
+# Anywhere, offline: no extra argument
+cmake -S . -B build -DENABLE_ESMF=ON -DCECE_BUILD_TESTING=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build build -j8
+```
+
+| Source | Ref | Directory |
+| --- | --- | --- |
+| Kokkos | `5.1.1` | `deps/kokkos` |
+| Kokkos Kernels | `5.1.1` | `deps/kokkos-kernels` |
+| ArborX | `v2.1` | `deps/ArborX` |
+
+- The script writes shallow checkouts into `deps/` in the CECE checkout (gitignored), with `deps/manifest.txt` (the commit of each) and `deps/cece-deps.cmake`. That file holds one `FETCHCONTENT_SOURCE_DIR_<NAME>` cache entry per source, so `FetchContent` takes the directory and downloads nothing.
+- CECE's `CMakeLists.txt` reads `deps/cece-deps.cmake` by itself when the file exists, and the configure then prints `CECE dependency fetched sources: <directory>`. This also holds when CECE is a subdirectory of a host model: run the script in the CECE checkout before the host's compile job, and pass nothing.
+- For any other place use `./scripts/fetch_deps.sh --prefix DIR` and configure with `-C DIR/cece-deps.cmake`. An entry given that way, or with `-D`, takes precedence over `deps/`.
+- A package the stack does provide is still preferred: the fetched sources are only what the `FetchContent` fallbacks use. For that reason `CECE_FETCH_DEPS` (on by default) has to stay on; it switches those fallbacks, not this script.
+- `FETCHCONTENT_FULLY_DISCONNECTED=ON` is the caller's to set. It makes a missing source stop the configure at once and keeps CMake from trying the network.
+- The script does not fetch what only the test suite needs (GTest, RapidCheck, the grid files, the Python test environment). A configure with `CECE_BUILD_TESTING=ON` still needs the network: configure with it off where there is none, then configure the same build directory again with `-DCECE_BUILD_TESTING=ON -DFETCHCONTENT_FULLY_DISCONNECTED=OFF` on a node that has it.
+- A second run leaves a directory that is already at its ref alone and needs no network. When a ref in the script's table has moved, the script stops and names the directory: remove it and run again. To stop using fetched sources, delete `deps/`.
+
 ## YAML Configuration
 
 CECE is configured using a YAML file that defines emission species, data sources, scaling factors, and processing parameters. The configuration system is built around the powerful **Stacking Engine** that combines multiple emission layers with sophisticated hierarchy and scaling rules.
