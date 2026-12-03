@@ -298,6 +298,9 @@ else()
   cece_register_dep("yaml-cpp" "${_cece_yaml_cpp_provider}")
 endif()
 
+# Kokkos Kernels options that must be in the cache before HELM AXIS adds it.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceKokkosKernelsOptions.cmake")
+
 # HELM Ingestion (subdirectories added individually because HELM has no root CMakeLists)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/helm/libs/tick/CMakeLists.txt")
   set(HELM_BUILD_TESTING_SAVE ${BUILD_TESTING})

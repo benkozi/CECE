@@ -440,3 +440,69 @@ def test_cmake_reads_the_fetched_sources_before_the_first_lookup():
         ["git", "check-ignore", "-q", "deps/manifest.txt"], cwd=REPO_ROOT, check=False
     )
     assert ignored.returncode == 0
+
+
+# --- cmake/CeceKokkosKernelsOptions.cmake ----------------------------------------------------------------
+# Kokkos Kernels 5.1.1, built from source without its default instantiations (what HELM AXIS asks for),
+# force-caches KOKKOSKERNELS_ENABLE_SUPERNODAL_SPTRSV, a spelling its own option check refuses on the next
+# configure of the same build directory. CECE turns the feature off before HELM is added.
+
+KOKKOS_KERNELS_SOURCE = os.path.join(REPO_ROOT, "deps", "kokkos-kernels")
+RECONFIGURE_PROJECT = os.path.join(REPO_ROOT, "tests", "kokkos_kernels_reconfigure")
+
+
+def test_cmake_sets_the_kokkos_kernels_options_before_helm():
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    include = text.index(
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceKokkosKernelsOptions.cmake")'
+    )
+    assert include < text.index("add_subdirectory(extern/helm/libs/axis")
+
+
+def _configure_kokkos_kernels_options(build, cece_options):
+    return subprocess.run(
+        [
+            "cmake",
+            "-S",
+            RECONFIGURE_PROJECT,
+            "-B",
+            str(build),
+            f"-DCECE_TEST_KK_SOURCE={KOKKOS_KERNELS_SOURCE}",
+            f"-DCECE_TEST_CECE_OPTIONS={'ON' if cece_options else 'OFF'}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_a_build_directory_with_kokkos_kernels_configures_twice(tmp_path):
+    import shutil
+
+    import pytest
+
+    if not os.path.isdir(KOKKOS_KERNELS_SOURCE) or shutil.which("cmake") is None:
+        pytest.skip("needs cmake and deps/kokkos-kernels (run scripts/fetch_deps.sh)")
+    refused = "You provided KOKKOSKERNELS_ENABLE_SUPERNODAL_SPTRSV"
+
+    # With CECE's options, any number of configures.
+    fixed = tmp_path / "fixed"
+    for _ in range(3):
+        done = _configure_kokkos_kernels_options(fixed, cece_options=True)
+        assert done.returncode == 0, done.stderr
+        assert "Disabling SUPERNODAL_SPTRSV" not in done.stderr
+
+    # Without them, the second fails. If this stops failing, Kokkos Kernels has fixed it and the options
+    # file can go.
+    plain = tmp_path / "plain"
+    assert _configure_kokkos_kernels_options(plain, cece_options=False).returncode == 0
+    done = _configure_kokkos_kernels_options(plain, cece_options=False)
+    assert done.returncode != 0
+    assert refused in done.stderr
+
+    # A build directory left that way by an earlier CECE is repaired, not just avoided.
+    done = _configure_kokkos_kernels_options(plain, cece_options=True)
+    assert done.returncode == 0, done.stderr
+    done = _configure_kokkos_kernels_options(plain, cece_options=True)
+    assert done.returncode == 0, done.stderr
