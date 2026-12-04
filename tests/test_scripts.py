@@ -506,3 +506,70 @@ def test_a_build_directory_with_kokkos_kernels_configures_twice(tmp_path):
     assert done.returncode == 0, done.stderr
     done = _configure_kokkos_kernels_options(plain, cece_options=True)
     assert done.returncode == 0, done.stderr
+
+
+# --- cmake/CeceFortranFlags.cmake ------------------------------------------------------------------------
+# GNU Fortran ends a free-form line at 132 columns, counted after the preprocessor has run, and __FILE__
+# becomes the absolute path of the source. The NUOPC cap passes file=__FILE__ to ESMF's error checks, so
+# without -ffree-line-length-none it compiles in a checkout with a short path and not in one with a long one.
+
+FORTRAN_FLAGS_FILE = os.path.join(REPO_ROOT, "cmake", "CeceFortranFlags.cmake")
+LINE_LENGTH_PROJECT = os.path.join(REPO_ROOT, "tests", "gnu_fortran_line_length")
+
+
+def test_cmake_sets_the_fortran_flags_before_any_fortran_target():
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    include = text.index(
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceFortranFlags.cmake")'
+    )
+    # After the language is enabled (the file reads the compiler's id), before the first target.
+    assert text.index("enable_language(Fortran)") < include
+    assert include < text.index("add_subdirectory(")
+    with open(FORTRAN_FLAGS_FILE) as handle:
+        flags = handle.read()
+    assert 'CMAKE_Fortran_COMPILER_ID STREQUAL "GNU"' in flags
+    assert "-ffree-line-length-none" in flags
+
+
+def _build_line_length_project(source, build, flags_file):
+    configure = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(source),
+            "-B",
+            str(build),
+            "-DCMAKE_Fortran_COMPILER=gfortran",
+            f"-DCECE_TEST_FLAGS_FILE={flags_file}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert configure.returncode == 0, configure.stderr
+    return subprocess.run(
+        ["cmake", "--build", str(build)], capture_output=True, text=True, check=False
+    )
+
+
+def test_gnu_fortran_compiles_a_source_whose_path_is_long(tmp_path):
+    import shutil
+
+    import pytest
+
+    if shutil.which("gfortran") is None or shutil.which("cmake") is None:
+        pytest.skip("needs cmake and gfortran")
+    # A checkout far from the root of the filesystem: the path alone is longer than a line may be.
+    source = tmp_path / ("a" * 70) / ("b" * 70) / "project"
+    shutil.copytree(LINE_LENGTH_PROJECT, source)
+    assert len(str(source / "file_macro.F90")) > 132
+
+    built = _build_line_length_project(source, tmp_path / "with", FORTRAN_FLAGS_FILE)
+    assert built.returncode == 0, built.stdout + built.stderr
+
+    # Without the flags the same source does not compile. If this stops failing, GNU Fortran no longer
+    # needs the flag.
+    built = _build_line_length_project(source, tmp_path / "without", "")
+    assert built.returncode != 0
+    assert "Line truncated" in built.stdout + built.stderr

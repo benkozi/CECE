@@ -79,6 +79,11 @@ if(CECE_HAS_FORTRAN AND CMAKE_Fortran_COMPILER_ID STREQUAL "IntelLLVM")
   set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -fp-model=precise")
 endif()
 
+# What CECE's Fortran sources need from the compiler (GNU: no limit on the length of a line).
+if(CECE_HAS_FORTRAN)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceFortranFlags.cmake")
+endif()
+
 # --- Dependencies ---
 #
 # Every external dependency is discovered with find_package() first; FetchContent
