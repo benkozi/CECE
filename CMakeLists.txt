@@ -260,6 +260,10 @@ endif()
 
 find_package(yaml-cpp 0.8 CONFIG QUIET)
 
+# The namespace of the yaml-cpp CECE builds itself: its own, so that it can be
+# linked beside the yaml-cpp inside a static ESMF.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceYamlCppNamespace.cmake")
+
 if(TARGET yaml-cpp::yaml-cpp)
   cece_register_dep("yaml-cpp" "system ${yaml-cpp_VERSION} (${yaml-cpp_DIR})")
   # Have HELM CONF reuse the same installation instead of its own FetchContent.
@@ -297,6 +301,7 @@ else()
     )
   endif()
   FetchContent_MakeAvailable(yaml-cpp)
+  cece_isolate_yaml_cpp(yaml-cpp)
   if(NOT TARGET yaml-cpp::yaml-cpp)
     add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
   endif()

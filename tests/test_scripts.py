@@ -689,3 +689,101 @@ def test_library_type_rejects_a_kind_that_is_not_shared_or_static(tmp_path):
     assert done.returncode != 0
     assert "CECE_LIBRARY_TYPE is 'MODULE'" in done.stderr
     assert "AUTO, SHARED or STATIC" in done.stderr
+
+
+YAML_CPP_NAMESPACE_FILE = os.path.join(REPO_ROOT, "cmake", "CeceYamlCppNamespace.cmake")
+YAML_CPP_NAMESPACE_PROJECT = os.path.join(REPO_ROOT, "tests", "yaml_cpp_namespace")
+
+
+def test_cmake_gives_the_yaml_cpp_it_builds_a_namespace_of_its_own():
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    include = text.index(
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceYamlCppNamespace.cmake")'
+    )
+    made = text.index("FetchContent_MakeAvailable(yaml-cpp)")
+    isolated = text.index("cece_isolate_yaml_cpp(yaml-cpp)")
+    # Only the yaml-cpp CECE builds: an installed one is someone else's library.
+    system = text.index('cece_register_dep("yaml-cpp" "system')
+    assert include < system < made < isolated
+    assert text.count("cece_isolate_yaml_cpp(") == 1
+    # Before anything that compiles against the target is declared.
+    assert isolated < text.index("add_subdirectory(extern/helm/libs/conf")
+
+
+def _build_yaml_cpp_namespace_project(build, *arguments):
+    configure = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            YAML_CPP_NAMESPACE_PROJECT,
+            "-B",
+            str(build),
+            f"-DCECE_TEST_NAMESPACE_FILE={YAML_CPP_NAMESPACE_FILE}",
+            *arguments,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert configure.returncode == 0, configure.stderr
+    built = subprocess.run(
+        ["cmake", "--build", str(build)], capture_output=True, text=True, check=False
+    )
+    return configure, built
+
+
+def test_two_copies_of_yaml_cpp_link_into_one_program_and_each_caller_gets_its_own(
+    tmp_path,
+):
+    import shutil
+
+    import pytest
+
+    if shutil.which("cmake") is None or shutil.which("c++") is None:
+        pytest.skip("needs cmake and a C++ compiler")
+    # Both copies in YAML: the link of the program stops on the second definition.
+    _, clash = _build_yaml_cpp_namespace_project(
+        tmp_path / "same", "-DCECE_YAML_CPP_NAMESPACE="
+    )
+    assert clash.returncode != 0
+    assert (
+        "multiple definition" in clash.stdout + clash.stderr
+        or "duplicate symbol" in clash.stdout + clash.stderr
+    )
+    # CECE's copy in its own namespace: it links, and neither caller reaches the other's copy.
+    configure, built = _build_yaml_cpp_namespace_project(tmp_path / "apart")
+    assert "-- CECE yaml-cpp namespace: cece_yaml" in configure.stdout
+    assert built.returncode == 0, built.stdout + built.stderr
+    ran = subprocess.run(
+        [str(tmp_path / "apart" / "consumer")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ran.stdout == "cece 8 esmf 6\n"
+
+
+def test_yaml_cpp_namespace_must_be_an_identifier(tmp_path):
+    import shutil
+
+    import pytest
+
+    if shutil.which("cmake") is None or shutil.which("c++") is None:
+        pytest.skip("needs cmake and a C++ compiler")
+    done = subprocess.run(
+        [
+            "cmake",
+            "-S",
+            YAML_CPP_NAMESPACE_PROJECT,
+            "-B",
+            str(tmp_path / "build"),
+            f"-DCECE_TEST_NAMESPACE_FILE={YAML_CPP_NAMESPACE_FILE}",
+            "-DCECE_YAML_CPP_NAMESPACE=not-a-name",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode != 0
+    assert "CECE_YAML_CPP_NAMESPACE is 'not-a-name'" in done.stderr

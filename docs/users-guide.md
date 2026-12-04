@@ -62,6 +62,7 @@ For active development, `-DCMAKE_BUILD_TYPE=Debug` disables optimizations so too
 | `Kokkos_ENABLE_CUDA` | Enable NVIDIA GPU support | `OFF` |
 | `Kokkos_ENABLE_HIP` | Enable AMD GPU support | `OFF` |
 | `CECE_LIBRARY_TYPE` | Kind of `cece_core` and `cece_driver`: `AUTO`, `SHARED` or `STATIC` (see [Building CECE Inside a Host Model](#building-cece-inside-a-host-model)) | `AUTO` |
+| `CECE_YAML_CPP_NAMESPACE` | Namespace of the yaml-cpp CECE builds itself, in place of `YAML`; empty leaves it as `YAML` (see [Building CECE Inside a Host Model](#building-cece-inside-a-host-model)) | `cece_yaml` |
 
 Example for targeting NVIDIA GPUs:
 ```bash
@@ -116,6 +117,7 @@ The configure log says which, and why: `CECE libraries: STATIC (a component of <
 - The host sets `ENABLE_ESMF=ON` and `CECE_BUILD_TESTING=OFF` before the `add_subdirectory()` call and links `cece_nuopc_cap`. The test executables are C++ links against the same ESMF target, so a host with a static ESMF and the Intel compilers cannot build them in its tree: run CECE's tests from a build of CECE by itself.
 - `-DCECE_LIBRARY_TYPE=SHARED` or `STATIC` overrides the choice either way, for a host that wants shared CECE libraries beside its own static ones, or for a static build of CECE by itself.
 - The HELM libraries CECE builds (`logs`, `amio_core`) keep their own kind. They do not link ESMF.
+- The yaml-cpp CECE builds itself (from `extern/yaml-cpp`, when the software stack has none) is compiled into the namespace `cece_yaml`, and the configure log says so: `CECE yaml-cpp namespace: cece_yaml`. ESMF carries a yaml-cpp of its own in the namespace `YAML`, and a static `libesmf.a` holds its objects; without a name of its own, CECE's copy collides with it in the host's executable (`multiple definition of 'YAML::Tag::Tag(YAML::Token const&)'`), or the link passes and a call lands in the wrong copy. The name is a compile definition (`YAML=cece_yaml`) on the `yaml-cpp` target, so it reaches every target that links it: another component of the same tree that links that target gets the same name and needs no change. Sources keep writing `YAML::`. A yaml-cpp installed in the stack is left as it is. `-DCECE_YAML_CPP_NAMESPACE=<name>` picks another name; an empty value leaves `YAML`.
 
 ## YAML Configuration
 
