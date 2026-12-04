@@ -537,7 +537,11 @@ if(CECE_HAS_FORTRAN)
   )
 endif()
 
-add_library(cece_core SHARED ${CECE_CORE_SRCS})
+# What kind of library cece_core and cece_driver are: shared when CECE is built
+# alone, the host's kind when CECE is a component of a host model.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")
+
+add_library(cece_core ${CECE_LIBRARY_KIND} ${CECE_CORE_SRCS})
 
 if(CECE_HAS_FORTRAN)
   set_target_properties(
@@ -590,7 +594,7 @@ target_compile_definitions(cece_core PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX)
 
 add_library(
   cece_driver
-  SHARED
+  ${CECE_LIBRARY_KIND}
   src/driver/cece_helm_graph.cpp
   src/driver/cece_grid_geometry.cpp
   src/driver/cece_regridder_utils.cpp
@@ -773,22 +777,29 @@ else()
 endif()
 
 # --- Standalone Driver Executable ---
-add_executable(cece_standalone_driver src/main.cpp)
-target_link_libraries(
-  cece_standalone_driver
-  PRIVATE
-    cece
-    HELM::DAGR
-    HELM::SPAN
-    HELM::TICK
-    AMIO::amio_core
-    HELM::AXIS
-    HELM::BLEND
-    Kokkos::kokkos
-    conf
-    yaml-cpp
-    MPI::MPI_CXX
-)
+# Not part of a host model's build: it is a program of CECE's own, and its link
+# is a C++ link against the host's ESMF target (see cmake/CeceLibraryType.cmake).
+# The tests run it, so a build with the tests has it whatever CECE is part of.
+if(CECE_TOP_LEVEL OR CECE_BUILD_TESTING)
+  add_executable(cece_standalone_driver src/main.cpp)
+  target_link_libraries(
+    cece_standalone_driver
+    PRIVATE
+      cece
+      HELM::DAGR
+      HELM::SPAN
+      HELM::TICK
+      AMIO::amio_core
+      HELM::AXIS
+      HELM::BLEND
+      Kokkos::kokkos
+      conf
+      yaml-cpp
+      MPI::MPI_CXX
+  )
+else()
+  message(STATUS "CECE standalone driver: left out (CECE is a component of ${CMAKE_PROJECT_NAME})")
+endif()
 
 # --- Dependency Resolution Summary ---
 get_property(_cece_dep_summary GLOBAL PROPERTY CECE_DEP_SUMMARY)

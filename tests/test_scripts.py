@@ -573,3 +573,119 @@ def test_gnu_fortran_compiles_a_source_whose_path_is_long(tmp_path):
     built = _build_line_length_project(source, tmp_path / "without", "")
     assert built.returncode != 0
     assert "Line truncated" in built.stdout + built.stderr
+
+
+LIBRARY_TYPE_FILE = os.path.join(REPO_ROOT, "cmake", "CeceLibraryType.cmake")
+LIBRARY_TYPE_PROJECT = os.path.join(REPO_ROOT, "tests", "library_type")
+
+
+def test_cmake_builds_its_libraries_as_the_library_type_file_decides():
+    import re
+
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    include = text.index(
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")'
+    )
+    # Decided before either library is declared, and neither names a kind of its own.
+    assert include < text.index("add_library(cece_core")
+    for library in ("cece_core", "cece_driver"):
+        declared = re.search(rf"add_library\(\s*{library}\s+(\S+)", text)
+        assert declared is not None, library
+        assert declared.group(1) == "${CECE_LIBRARY_KIND}", library
+
+
+def test_cmake_leaves_the_standalone_driver_out_of_a_component_build():
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        lines = handle.read().splitlines()
+    driver = lines.index("  add_executable(cece_standalone_driver src/main.cpp)")
+    # The tests run the driver, so a build with the tests has it whatever CECE is part of.
+    assert lines[driver - 1] == "if(CECE_TOP_LEVEL OR CECE_BUILD_TESTING)"
+
+
+def _decide_library_type(build, source, *arguments):
+    return subprocess.run(
+        [
+            "cmake",
+            "-S",
+            str(source),
+            "-B",
+            str(build),
+            f"-DCECE_TEST_LIBRARY_TYPE_FILE={LIBRARY_TYPE_FILE}",
+            *arguments,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _library_type_cases():
+    alone = os.path.join(LIBRARY_TYPE_PROJECT, "component")
+    host = LIBRARY_TYPE_PROJECT
+    return [
+        # CECE alone: shared, as it has always been, whatever BUILD_SHARED_LIBS says.
+        ("alone", alone, [], "kind=SHARED top_level=ON"),
+        (
+            "alone-host-static",
+            alone,
+            ["-DBUILD_SHARED_LIBS=OFF"],
+            "kind=SHARED top_level=ON",
+        ),
+        (
+            "alone-asked-static",
+            alone,
+            ["-DCECE_LIBRARY_TYPE=STATIC"],
+            "kind=STATIC top_level=ON",
+        ),
+        # A component of a host: what the host builds, static unless it says otherwise.
+        ("component", host, [], "kind=STATIC top_level=OFF"),
+        (
+            "component-host-static",
+            host,
+            ["-DBUILD_SHARED_LIBS=OFF"],
+            "kind=STATIC top_level=OFF",
+        ),
+        (
+            "component-host-shared",
+            host,
+            ["-DBUILD_SHARED_LIBS=ON"],
+            "kind=SHARED top_level=OFF",
+        ),
+        (
+            "component-asked-shared",
+            host,
+            ["-DCECE_LIBRARY_TYPE=SHARED"],
+            "kind=SHARED top_level=OFF",
+        ),
+    ]
+
+
+def test_library_type_follows_the_host_when_cece_is_a_component(tmp_path):
+    import shutil
+
+    import pytest
+
+    if shutil.which("cmake") is None:
+        pytest.skip("needs cmake")
+    for name, source, arguments, expected in _library_type_cases():
+        done = _decide_library_type(tmp_path / name, source, *arguments)
+        assert done.returncode == 0, f"{name}: {done.stderr}"
+        assert f"decided: {expected}" in done.stdout, f"{name}: {done.stdout}"
+        # The configure log says what was decided and why.
+        assert "-- CECE libraries: " in done.stdout, f"{name}: {done.stdout}"
+
+
+def test_library_type_rejects_a_kind_that_is_not_shared_or_static(tmp_path):
+    import shutil
+
+    import pytest
+
+    if shutil.which("cmake") is None:
+        pytest.skip("needs cmake")
+    done = _decide_library_type(
+        tmp_path / "build", LIBRARY_TYPE_PROJECT, "-DCECE_LIBRARY_TYPE=MODULE"
+    )
+    assert done.returncode != 0
+    assert "CECE_LIBRARY_TYPE is 'MODULE'" in done.stderr
+    assert "AUTO, SHARED or STATIC" in done.stderr

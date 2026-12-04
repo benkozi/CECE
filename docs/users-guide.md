@@ -61,6 +61,7 @@ For active development, `-DCMAKE_BUILD_TYPE=Debug` disables optimizations so too
 | `Kokkos_ENABLE_OPENMP` | Enable OpenMP multi-core support | `ON` (if OpenMP detected) |
 | `Kokkos_ENABLE_CUDA` | Enable NVIDIA GPU support | `OFF` |
 | `Kokkos_ENABLE_HIP` | Enable AMD GPU support | `OFF` |
+| `CECE_LIBRARY_TYPE` | Kind of `cece_core` and `cece_driver`: `AUTO`, `SHARED` or `STATIC` (see [Building CECE Inside a Host Model](#building-cece-inside-a-host-model)) | `AUTO` |
 
 Example for targeting NVIDIA GPUs:
 ```bash
@@ -99,6 +100,22 @@ cmake --build build -j8
 - `FETCHCONTENT_FULLY_DISCONNECTED=ON` is the caller's to set. It makes a missing source stop the configure at once and keeps CMake from trying the network.
 - The script does not fetch what only the test suite needs (GTest, RapidCheck, the grid files, the Python test environment). A configure with `CECE_BUILD_TESTING=ON` still needs the network: configure with it off where there is none, then configure the same build directory again with `-DCECE_BUILD_TESTING=ON -DFETCHCONTENT_FULLY_DISCONNECTED=OFF` on a node that has it.
 - A second run leaves a directory that is already at its ref alone and needs no network. When a ref in the script's table has moved, the script stops and names the directory: remove it and run again. To stop using fetched sources, delete `deps/`.
+
+### Building CECE Inside a Host Model
+
+A host model that builds its components in one CMake tree adds CECE with `add_subdirectory()`, as the UFS weather model does. CECE then builds what the host builds:
+
+| CECE is | `cece_core`, `cece_driver` | `cece_standalone_driver` |
+| --- | --- | --- |
+| the project being built | shared libraries | built |
+| a component of a host | static libraries, or shared when the host sets `BUILD_SHARED_LIBS=ON` | left out, unless `CECE_BUILD_TESTING=ON` (the tests run it) |
+
+The configure log says which, and why: `CECE libraries: STATIC (a component of <host>, which builds static libraries)`.
+
+- A host that links static components into one executable with its Fortran driver needs the static kind. Such a host usually finds ESMF as a static library with ESMF's own `FindESMF.cmake`, which puts `esmf.mk`'s Fortran link line on the `ESMF::ESMF` target. A shared `cece_core` is linked by the C++ driver, which rejects the Fortran driver's options on that line (with the Intel compilers `icpx: error: unknown argument: '-cxxlib'` and `'-threads'`). A static `cece_core` has no link step: that line is used once, by the host, with the driver it is for.
+- The host sets `ENABLE_ESMF=ON` and `CECE_BUILD_TESTING=OFF` before the `add_subdirectory()` call and links `cece_nuopc_cap`. The test executables are C++ links against the same ESMF target, so a host with a static ESMF and the Intel compilers cannot build them in its tree: run CECE's tests from a build of CECE by itself.
+- `-DCECE_LIBRARY_TYPE=SHARED` or `STATIC` overrides the choice either way, for a host that wants shared CECE libraries beside its own static ones, or for a static build of CECE by itself.
+- The HELM libraries CECE builds (`logs`, `amio_core`) keep their own kind. They do not link ESMF.
 
 ## YAML Configuration
 
