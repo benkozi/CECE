@@ -595,6 +595,30 @@ def test_cmake_builds_its_libraries_as_the_library_type_file_decides():
         assert declared.group(1) == "${CECE_LIBRARY_KIND}", library
 
 
+def test_cmake_gives_helm_logs_and_amio_the_kind_of_its_own_libraries():
+    import re
+
+    with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
+        text = handle.read()
+    include = text.index(
+        'include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")'
+    )
+    # HELM declares logs and amio with the kind its own options name, so the options have to be in
+    # the cache, with CECE's kind, before either directory is added.
+    for option, directory in (
+        ("LOGS_LIBRARY_TYPE", "extern/helm/libs/logs"),
+        ("AMIO_LIBRARY_TYPE", "extern/helm/libs/amio"),
+    ):
+        chosen = re.search(
+            rf'set\(\s*{option}\s+"\$\{{CECE_LIBRARY_KIND\}}"\s+CACHE STRING\s+"[^"]*"\s+FORCE\s*\)',
+            text,
+        )
+        assert chosen is not None, option
+        assert (
+            include < chosen.start() < text.index(f"add_subdirectory({directory} ")
+        ), option
+
+
 def test_cmake_leaves_the_standalone_driver_out_of_a_component_build():
     with open(os.path.join(REPO_ROOT, "CMakeLists.txt")) as handle:
         lines = handle.read().splitlines()

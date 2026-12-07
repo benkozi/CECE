@@ -311,8 +311,34 @@ endif()
 # Kokkos Kernels options that must be in the cache before HELM AXIS adds it.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceKokkosKernelsOptions.cmake")
 
+# What kind of library cece_core and cece_driver are: shared when CECE is built
+# alone, the host's kind when CECE is a component of a host model. Decided here,
+# before HELM is added, because HELM's logs and amio take the same kind.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")
+
 # HELM Ingestion (subdirectories added individually because HELM has no root CMakeLists)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/helm/libs/tick/CMakeLists.txt")
+  # logs and amio are the two HELM libraries with a kind of their own (shared
+  # unless told otherwise). In a static host they have to be static too: a host
+  # such as the UFS weather model copies its executable out of the build tree
+  # and deletes the tree, and a shared liblogs or libamio would be left behind
+  # there, with the executable's run path pointing at it.
+  set(
+    LOGS_LIBRARY_TYPE
+    "${CECE_LIBRARY_KIND}"
+    CACHE STRING
+    "Library type of HELM logs (set by CECE from CECE_LIBRARY_TYPE)"
+    FORCE
+  )
+  set(
+    AMIO_LIBRARY_TYPE
+    "${CECE_LIBRARY_KIND}"
+    CACHE STRING
+    "Library type of HELM amio (set by CECE from CECE_LIBRARY_TYPE)"
+    FORCE
+  )
+  message(STATUS "CECE HELM libraries (logs, amio): ${CECE_LIBRARY_KIND}")
+
   set(HELM_BUILD_TESTING_SAVE ${BUILD_TESTING})
   set(BUILD_TESTING OFF)
 
@@ -542,10 +568,8 @@ if(CECE_HAS_FORTRAN)
   )
 endif()
 
-# What kind of library cece_core and cece_driver are: shared when CECE is built
-# alone, the host's kind when CECE is a component of a host model.
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")
-
+# CECE_LIBRARY_KIND comes from cmake/CeceLibraryType.cmake, included before the
+# HELM libraries are added.
 add_library(cece_core ${CECE_LIBRARY_KIND} ${CECE_CORE_SRCS})
 
 if(CECE_HAS_FORTRAN)
