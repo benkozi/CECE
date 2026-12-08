@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <axis/topology/mesh_builder.hpp>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <fstream>
@@ -17,7 +18,9 @@
 #include <stdexcept>
 
 #include "cece/cece_amio_utils.hpp"
+#include "cece/cece_fnv1a.hpp"
 #include "cece/cece_logger.hpp"
+#include "cece/cece_memory_probe.hpp"
 
 namespace cece::io {
 
@@ -1151,11 +1154,75 @@ axis::topology::UnstructuredMesh<Kokkos::HostSpace> build_block_mesh_with_corner
     return grid.to_unstructured();
 }
 
+namespace {
+/// Every field of the settings, as text, for the keys below.
+std::string geometry_settings_text(const GeometrySettings& settings) {
+    std::ostringstream text;
+    text << "gridspec=" << settings.gridspec_file << ";named=" << settings.named_grid << ";lon=" << settings.longitude_variable
+         << ";lat=" << settings.latitude_variable << ";reconstruction=" << static_cast<int>(settings.reconstruction) << ";periodicity=";
+    if (settings.longitude_periodicity) {
+        const auto& periodicity = *settings.longitude_periodicity;
+        text << periodicity.periodic << ':' << std::bit_cast<std::uint64_t>(periodicity.period) << ':' << periodicity.increasing;
+    } else {
+        text << "unset";
+    }
+    text << ";boundary=" << (settings.boundary_model ? std::to_string(static_cast<int>(*settings.boundary_model)) : std::string("unset"))
+         << ";area=" << (settings.area_model ? std::to_string(static_cast<int>(*settings.area_model)) : std::string("unset"))
+         << ";same_order=" << settings.same_order_declared;
+    return text.str();
+}
+}  // namespace
+
+std::string shared_regrid_plan_key(const GridGeometry& loaded_source, const GeometrySettings& source_settings, const std::string& canonical_method,
+                                   int j0, int j1, const std::string& destination_fingerprint) {
+    std::ostringstream key;
+    key << "source=" << loaded_source.nx << 'x' << loaded_source.ny << ':' << loaded_source.revision
+        << "|source_settings=" << geometry_settings_text(source_settings) << "|method=" << canonical_method << "|band=" << j0 << ':' << j1
+        << "|destination=" << destination_fingerprint;
+    return key.str();
+}
+
+std::string regrid_destination_fingerprint(int nx, int ny, const std::vector<double>& target_lons, const std::vector<double>& target_lats,
+                                           const std::string& dst_gridspec_file, const GeometrySettings& destination_settings,
+                                           const std::vector<double>* corner_lon, const std::vector<double>* corner_lat) {
+    cece::detail::Fnv1aHasher hasher;
+    auto add_values = [&](const std::vector<double>* values) {
+        hasher.add(values != nullptr ? values->size() + 1U : 0U);
+        if (values != nullptr)
+            for (double value : *values) hasher.add(std::bit_cast<std::uint64_t>(value));
+    };
+    hasher.add(static_cast<std::uint64_t>(nx));
+    hasher.add(static_cast<std::uint64_t>(ny));
+    add_values(&target_lons);
+    add_values(&target_lats);
+    add_values(corner_lon);
+    add_values(corner_lat);
+    std::ostringstream text;
+    text << hasher.value() << ";gridspec=" << dst_gridspec_file << ';' << geometry_settings_text(destination_settings);
+    return text.str();
+}
+
+bool publish_shared_regrid_plan(SharedRegridPlans& shared, const std::string& key, RegridPlan& plan) {
+    if (key.empty() || !plan.built) return false;
+    // The sparse operator apply() uses is built lazily and cached on the matrix
+    // object. Built here, before the plan is copied, every copy refers to the
+    // same arrays; built later, each copy would allocate its own.
+    if (!plan.identity && plan.matrix.is_csr() && plan.matrix.nnz() > 0 && !plan.matrix.has_linear_reconstruction())
+        (void)plan.matrix.kk_crs_matrix();
+    shared.plans.insert_or_assign(key, plan);
+    return true;
+}
+
 bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const std::vector<double>& target_lons,
                        const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const std::string& src_gridspec_file,
                        const std::string& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings,
-                       const GeometrySettings& destination_settings, const std::vector<double>* corner_lon, const std::vector<double>* corner_lat) {
+                       const GeometrySettings& destination_settings, const std::vector<double>* corner_lon, const std::vector<double>* corner_lat,
+                       SharedRegridPlans* shared) {
     plan = RegridPlan{};
+    if (shared != nullptr) {
+        shared->last_key.clear();
+        shared->last_reused = false;
+    }
     // Host block: the parent grid's true corners are the destination cell boundaries.
     const bool explicit_corners = corner_lon != nullptr && corner_lat != nullptr && !corner_lon->empty();
     if (explicit_corners && (j0 != 0 || j1 != ny)) {
@@ -1167,6 +1234,32 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
     source_geometry_settings.gridspec_file = src_gridspec_file;
     const GridGeometry loaded_source = load_grid_geometry(read_dataset, source_geometry_settings);
     plan.source_geometry_revision = loaded_source.revision;
+    // A plan already published for the same source grid, method, band and
+    // destination serves this stream too. Looked up here, before the source
+    // mesh is prepared: that mesh and the weight generation are the cost.
+    if (shared != nullptr) {
+        std::string canonical_method;
+        try {
+            canonical_method = resolve_regrid_method(map_algo).canonical_name;
+        } catch (const std::exception&) {
+            // An unsupported method is reported by the staged resolution below; nothing is shared for it.
+        }
+        if (!canonical_method.empty()) {
+            shared->last_key = shared_regrid_plan_key(
+                loaded_source, source_geometry_settings, canonical_method, j0, j1,
+                regrid_destination_fingerprint(nx, ny, target_lons, target_lats, dst_gridspec_file, destination_settings,
+                                               explicit_corners ? corner_lon : nullptr, explicit_corners ? corner_lat : nullptr) +
+                    ";tag=" + shared->destination_tag);
+            const auto published = shared->plans.find(shared->last_key);
+            if (published != shared->plans.end() && published->second.built) {
+                plan = published->second;
+                shared->last_reused = true;
+                CECE_LOG_DEBUG("[DRIVER] regrid plan shared: a published plan matches this " + std::to_string(loaded_source.nx) + "x" +
+                               std::to_string(loaded_source.ny) + " source grid, method, band and destination (no mesh, no weights built)");
+                return true;
+            }
+        }
+    }
     const auto source_geometry_owner = std::make_shared<const GridGeometry>(loaded_source);
     const PreparedGeometry prepared_source = prepare_grid_geometry(source_geometry_owner, source_geometry_settings);
     const bool source_has_prepared_cells = prepared_source.cells.has_value();
@@ -1176,6 +1269,9 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
     plan.file_ny = loaded_source.ny;
     const std::vector<double>& src_lons = loaded_source.center_lon;
     const std::vector<double>& src_lats = loaded_source.center_lat;
+    // Memory of this rank at the stages of the build, while each stage's
+    // structures are alive (debug level only; cece_memory_probe.hpp).
+    cece::LogMemory("plan stage=source_geometry src=" + std::to_string(plan.file_nx) + "x" + std::to_string(plan.file_ny));
 
     {
         double min_lon = *std::min_element(src_lons.begin(), src_lons.end());
@@ -1412,6 +1508,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
     // A. Build the (global) source mesh and the rank-local destination sub-mesh.
     auto src_mesh =
         prepared_source.cells ? *prepared_source.cells : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
+    cece::LogMemory("plan stage=source_mesh cells=" + std::to_string(src_mesh.n_cells()));
 
     const bool curvilinear_target = (target_lons.size() == static_cast<size_t>(nx) * ny && ny > 1);
 
@@ -1552,6 +1649,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
     // C. Generate the sparse weight matrix once and convert to CSR for fast apply.
     plan.matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src_mesh, dst_mesh, regrid_cfg);
     plan.matrix.to_csr();
+    cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) + " dst_cells=" + std::to_string(dst_mesh.n_cells()));
 
     // Source-row window (band-scoped reads): the exact latitude rows of the
     // SOURCE grid this rank's weight matrix references, derived from the COO

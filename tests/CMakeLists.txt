@@ -214,6 +214,15 @@ target_compile_definitions(
   PRIVATE CECE_TEST_CONFIG="${PROJECT_SOURCE_DIR}/tests/cece_control_mock.yaml"
 )
 
+# Log level of a run from CECE_LOG_LEVEL / cece_data.debug_level, and the
+# [MEM] debug records that measure memory per rank (CECE#202).
+cece_add_gtest(test_log_level_switch NO_CECE LINK cece_core)
+cece_add_gtest(test_memory_probe NO_CECE LINK cece_core)
+
+# One regrid plan for streams whose files carry the same source grid (CECE#202):
+# the shared key, and build_regrid_plan returning a published plan's copy.
+cece_add_gtest(test_shared_regrid_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+
 # --- Physics schemes ---------------------------------------------------------
 # FENGSHA Dust Scheme Property Tests
 cece_add_gtest(test_fengsha_properties)

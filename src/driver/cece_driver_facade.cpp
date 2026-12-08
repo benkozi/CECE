@@ -26,6 +26,7 @@
 #include "cece/cece_internal.hpp"
 #include "cece/cece_local_time.hpp"
 #include "cece/cece_logger.hpp"
+#include "cece/cece_memory_probe.hpp"
 #include "cece/cece_mpi_env.hpp"
 #include "cece/cece_regridder_utils.hpp"
 #include "cece/cece_standalone_writer.hpp"
@@ -732,6 +733,9 @@ CeceDriverOrchestrator::CeceDriverOrchestrator(const std::string& config_file, i
                                      destination_geometry_settings_.named_grid + ":" + destination_geometry_settings_.longitude_variable + ":" +
                                      destination_geometry_settings_.latitude_variable + ":" +
                                      std::to_string(static_cast<int>(destination_geometry_settings_.reconstruction));
+    // Shared plans belong to one destination: start empty for this one.
+    shared_regrid_plans_.plans.clear();
+    shared_regrid_plans_.destination_tag = destination_geometry_revision_;
 
     has_earthaccess_streams_ = HasEarthAccessStreams(config_file_);
     if (has_earthaccess_streams_) {
@@ -1294,6 +1298,10 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         const bool has_stream_config = cfg_it != stream_configs_.end();
         const StreamConfig cfg = has_stream_config ? cfg_it->second : StreamConfig{};
         Kokkos::Profiling::ScopedRegion stream_region("CECE::AdvanceTime::" + std::filesystem::path(cfg.input_file_path).stem().string());
+        // Memory of this rank around this stream variable's whole ingest, its
+        // plan build and each record read (debug level only).
+        const std::string mem_label = "stream=" + var_name + " file=" + std::filesystem::path(cfg.input_file_path).filename().string();
+        cece::LogMemory("ingest begin " + mem_label);
 
         std::string input_file_path = cfg.input_file_path;
         std::string input_var_name = cfg.input_var_name;
@@ -1438,22 +1446,33 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
             //    reused for every timestep.
             auto plan_it = regrid_plans_.find(stream_key);
             std::optional<cece::io::RegridPlan> candidate_plan;
+            // Key under which this step's build may be shared with later streams on the same source grid.
+            std::string shared_plan_key;
+            bool shared_plan_reused = false;
             if (file_records_ready && (plan_it == regrid_plans_.end() || !plan_it->second.built)) {
                 cece::io::RegridPlan plan;
                 bool local_plan_built = false;
+                shared_regrid_plans_.last_key.clear();
+                shared_regrid_plans_.last_reused = false;
                 Kokkos::Profiling::ScopedRegion plan_region("CECE::RegridPlan");
+                cece::LogMemory("plan begin " + mem_label);
                 try {
                     // A host block passes the parent grid's true corners as the destination cell boundaries.
-                    local_plan_built = cece::io::build_regrid_plan(read_dataset, nx_, ny_, target_lons_, target_lats_, mapalgo, j0, j1,
-                                                                   input_gridspec_file, gridspec_file_, plan, cfg.source_geometry,
-                                                                   destination_geometry_settings_,
-                                                                   target_corner_lons_.empty() ? nullptr : &target_corner_lons_,
-                                                                   target_corner_lats_.empty() ? nullptr : &target_corner_lats_);
+                    local_plan_built = cece::io::build_regrid_plan(
+                        read_dataset, nx_, ny_, target_lons_, target_lats_, mapalgo, j0, j1, input_gridspec_file, gridspec_file_, plan,
+                        cfg.source_geometry, destination_geometry_settings_, target_corner_lons_.empty() ? nullptr : &target_corner_lons_,
+                        target_corner_lats_.empty() ? nullptr : &target_corner_lats_, &shared_regrid_plans_);
                 } catch (const std::exception& error) {
                     failure_detail = "regrid plan construction threw an exception: " + std::string(error.what());
                 } catch (...) {
                     failure_detail = "regrid plan construction threw an unknown exception";
                 }
+                cece::LogMemory("plan end " + mem_label + " src=" + std::to_string(plan.file_nx) + "x" + std::to_string(plan.file_ny) +
+                                " src_cells=" + std::to_string(static_cast<long long>(plan.file_nx) * plan.file_ny) +
+                                " window_rows=" + std::to_string(plan.src_rows) + " built=" + (local_plan_built ? "1" : "0") +
+                                " shared=" + (shared_regrid_plans_.last_reused ? "1" : "0"));
+                shared_plan_key = shared_regrid_plans_.last_key;
+                shared_plan_reused = shared_regrid_plans_.last_reused;
                 if (!local_plan_built) {
                     CECE_LOG_DEBUG("[DRIVER] build_regrid_plan failed for '" + var_name + "'");
                     if (failure_detail.empty()) failure_detail = "regrid plan construction failed (could not read source grid coordinates)";
@@ -1473,6 +1492,9 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                 source_geometry_revisions_.insert_or_assign(geometry_cache_key,
                                                             SourceGeometryRevision{source_file_signature, candidate_plan->source_geometry_revision});
                 stream_key = GeometryPlanKey(cfg);
+                // Every rank accepted its plan: offer a newly built one to later streams whose files
+                // carry the same source grid (before the candidate is moved into the per-stream cache).
+                if (!shared_plan_reused) (void)cece::io::publish_shared_regrid_plan(shared_regrid_plans_, shared_plan_key, *candidate_plan);
                 if (cece::io::publish_regrid_plan_if_ready(all_plans_ready, stream_key, candidate_plan, regrid_plans_)) {
                     plan_it = regrid_plans_.find(stream_key);
                     // A published replacement invalidates endpoint data bound to
@@ -1690,6 +1712,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     // min..max matrix column) and stay zero-filled.
                     auto read_slab = [&](int t_idx, std::vector<double>& out, int& slab_nx, int& slab_ny) -> bool {
                         Kokkos::Profiling::ScopedRegion read_region("CECE::Read");
+                        cece::LogMemory("read begin " + mem_label + " record=" + std::to_string(t_idx));
                         amio_view_handle slab_view = nullptr;
                         amio_bbox_t bbox{};
                         const int fny_global_full = have_shape && var_shape.rank >= 2 ? static_cast<int>(var_shape.extents[var_shape.rank - 2]) : 0;
@@ -1835,6 +1858,8 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                                        std::to_string(global_record_elements) + " elements, view " + std::to_string(view_record_elements) +
                                        ", records_in_view=" + std::to_string(records_in_view) + ", " + std::to_string(elem_size) + "-byte dtype " +
                                        std::to_string(static_cast<int>(slab_dtype)) + ")");
+                        cece::LogMemory("read end " + mem_label + " record=" + std::to_string(t_idx) + " window_rows=" + std::to_string(win_rows) +
+                                        " of " + std::to_string(fny_global) + " buffer_elements=" + std::to_string(global_record_elements));
                         return true;
                     };
 
@@ -2016,6 +2041,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         // them. No edit to IngestEmissionsInline itself is required.
         CECE_LOG_INFO("[DRIVER] Ingested field '" + var_name + "' with band shape " + std::to_string(nx_) + "x" + std::to_string(band_.ny_local) +
                       "x" + std::to_string(field_nlev));
+        cece::LogMemory("ingest end " + mem_label);
     }
 
     step_index_++;

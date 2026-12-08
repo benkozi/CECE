@@ -392,6 +392,10 @@ class CeceDriverOrchestrator {
     // The interpolation weights depend only on source grid, target grid, and
     // mapping algorithm — not on the variable name.
     std::unordered_map<std::string, io::RegridPlan> regrid_plans_;
+    /// Plans by what they are computed from, without the file's name: streams whose files carry the same
+    /// source grid share one (io::SharedRegridPlans). Entries are copies of regrid_plans_ entries and
+    /// refer to the same weight arrays.
+    io::SharedRegridPlans shared_regrid_plans_;
     // Loaded geometry fingerprints are paired with the source file signature
     // so the content snapshot is reused while that file revision stays fixed.
     std::unordered_map<std::string, SourceGeometryRevision> source_geometry_revisions_;

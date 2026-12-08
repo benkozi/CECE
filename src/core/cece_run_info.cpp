@@ -8,6 +8,8 @@
  *   - Optional run-log file (driver.log_file / output.log_file) tee'd from
  *     rank 0's stdout, so `> cece.log` redirection is no longer required.
  *   - Informational stdout suppressed on non-root MPI ranks to keep logs clean.
+ *   - The log level from CECE_LOG_LEVEL or cece_data.debug_level
+ *     (cece_log_level.hpp); with debug on, every rank's records reach stdout.
  *   - A descriptive startup banner (MPI tasks, threads, execution space, grid,
  *     simulation window, species, output fields, and input streams).
  *
@@ -22,9 +24,13 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <ostream>
+#include <stdexcept>
 #include <string>
 
 #include "cece/cece_fatal.hpp"
+#include "cece/cece_log_level.hpp"
 #include "cece/cece_log_setup.hpp"
 #include "cece/cece_logger.hpp"
 #include "cece/cece_mpi_env.hpp"
@@ -87,6 +93,19 @@ void cece_run_log_setup(const char* config_path, int path_len) {
         config_ok = false;
     }
 
+    // Log level: CECE_LOG_LEVEL, then cece_data.debug_level (cece_log_level.hpp).
+    // This function cannot report failure (void, also called from Fortran), so
+    // an unknown CECE_LOG_LEVEL leaves the level alone here; CeceSimulation::create
+    // raises it as a failed initialization on every launch path.
+    bool debug_on = false;
+    try {
+        const int debug_level = config_ok ? config.get_or("cece_data.debug_level", 0) : 0;
+        const std::optional<cece::LogLevel> level = cece::ApplyLogLevel(debug_level);
+        debug_on = level.has_value() && *level == cece::LogLevel::DEBUG;
+    } catch (const std::exception&) {
+        debug_on = false;
+    }
+
     // Determine optional log file path.
     std::string log_file_path;
     if (config_ok) {
@@ -111,6 +130,8 @@ void cece_run_log_setup(const char* config_path, int path_len) {
     // is the standard idiom for redirecting a standard stream's buffer.
     static bool stdout_redirected = false;
     std::streambuf* const console_buf = std::cout.rdbuf();
+    // The process's stdout as this function first found it, before any redirect below.
+    static std::streambuf* const first_stdout_buf = console_buf;
     if (!stdout_redirected && my_rank == 0 && !log_file_path.empty()) {
         auto* log_file_stream = new std::ofstream(log_file_path);
         if (log_file_stream->is_open()) {
@@ -131,6 +152,17 @@ void cece_run_log_setup(const char* config_path, int path_len) {
         auto* cout_null_sink = new std::ofstream("/dev/null");
         std::cout.rdbuf(cout_null_sink->rdbuf());
         stdout_redirected = true;
+    }
+
+    // Debug records are written on every rank, and the logger's default sink
+    // is std::cout, which a non-root rank has just discarded: give that rank
+    // a sink on the real stdout. Added once (this function runs twice in a
+    // coupled run) and leaked for the same reason as the streams above.
+    static bool debug_sink_added = false;
+    if (debug_on && my_rank != 0 && !debug_sink_added) {
+        auto* rank_stdout = new std::ostream(first_stdout_buf);
+        cece::CeceLogger::GetInstance().AddStreamSink(*rank_stdout);
+        debug_sink_added = true;
     }
 
     // Only rank 0 renders the banner (others are suppressed anyway).

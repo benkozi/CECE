@@ -108,6 +108,49 @@ struct RegridPlan {
     bool built = false;                          ///< true once weights are generated
 };
 
+/// Plans that streams with the same source grid can share (ufs-community/CECE#202).
+///
+/// A plan is cached per stream under a key that starts with the stream's file,
+/// so twelve inventories on one 0.1 degree grid used to build twelve identical
+/// plans on every rank: eight seconds and about a gibibyte of working memory
+/// each. This second cache is keyed by what a plan is computed from, without
+/// the file's name (shared_regrid_plan_key). build_regrid_plan consults it
+/// right after the source coordinates are loaded, before any mesh or weight is
+/// built, and returns a copy of a published plan on a hit. The copy is cheap:
+/// the weight arrays are Kokkos views, so both plans refer to the same memory.
+///
+/// The owner publishes with publish_shared_regrid_plan once the plan is
+/// accepted (the facade does so after the collective readiness gate).
+struct SharedRegridPlans {
+    /// Fingerprint of destination inputs build_regrid_plan cannot see, for
+    /// instance the revision of the destination gridspec file. It may stay empty.
+    std::string destination_tag;
+    std::unordered_map<std::string, RegridPlan> plans;  ///< published plans by shared key
+    std::string last_key;                               ///< out: shared key of the latest build that loaded its source geometry
+    bool last_reused = false;                           ///< out: that build returned a copy of a published plan
+};
+
+/// Key of everything a plan build depends on apart from which file the source
+/// geometry was read from: the loaded source snapshot (its fingerprint, which
+/// covers the ordered coordinates, bounds, masks and the names of the
+/// coordinate variables), the source geometry settings, the canonical method,
+/// the destination band and a fingerprint of the destination.
+std::string shared_regrid_plan_key(const GridGeometry& loaded_source, const GeometrySettings& source_settings, const std::string& canonical_method,
+                                   int j0, int j1, const std::string& destination_fingerprint);
+
+/// Fingerprint of the destination as build_regrid_plan receives it: dimensions,
+/// ordered center coordinates, explicit corners when given, the destination
+/// gridspec path and the destination geometry settings.
+std::string regrid_destination_fingerprint(int nx, int ny, const std::vector<double>& target_lons, const std::vector<double>& target_lats,
+                                           const std::string& dst_gridspec_file, const GeometrySettings& destination_settings,
+                                           const std::vector<double>* corner_lon, const std::vector<double>* corner_lat);
+
+/// Publish a built plan under the key of the build that produced it (the
+/// `last_key` of that build). Builds the plan's cached sparse operator first,
+/// so every later copy shares it too. Returns false, and publishes nothing,
+/// for an empty key or a plan that is not built.
+bool publish_shared_regrid_plan(SharedRegridPlans& shared, const std::string& key, RegridPlan& plan);
+
 /// Commit a locally built candidate plan only after collective readiness has
 /// succeeded on every rank. Returns true only when the cache was updated.
 bool publish_regrid_plan_if_ready(bool all_ranks_ready, const std::string& key, std::optional<RegridPlan>& candidate,
@@ -129,11 +172,14 @@ bool same_spherical_grid_coordinates(int nx, int ny, const std::vector<double>& 
 /// `corner_lon`/`corner_lat`, when given, are the explicit destination corners of a host block
 /// ((nx+1)*(ny+1) each) and require the whole block as the band ([j0, j1) == [0, ny)); they
 /// take precedence over the destination gridspec and reconstruction settings.
+/// `shared`, when given, is consulted after the source geometry is loaded: a
+/// published plan for the same inputs is returned as a copy, with no mesh or
+/// weight built (see SharedRegridPlans).
 bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const std::vector<double>& target_lons,
                        const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const std::string& src_gridspec_file,
                        const std::string& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings = {},
                        const GeometrySettings& destination_settings = {}, const std::vector<double>* corner_lon = nullptr,
-                       const std::vector<double>* corner_lat = nullptr);
+                       const std::vector<double>* corner_lat = nullptr, SharedRegridPlans* shared = nullptr);
 
 /// Apply a previously built plan to one source field snapshot, producing the
 /// rank-local destination slice `local_dst` of size nx * (j1 - j0), laid out
