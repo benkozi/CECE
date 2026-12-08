@@ -158,6 +158,27 @@ def test_driver_num_threads_round_trip_and_bounds():
         config.CeceConfig.from_dict({"driver": {"num_threads": 0}})
 
 
+def test_driver_netcdf_chunk_cache_bytes_round_trip_and_bounds():
+    parsed = config.CeceConfig.from_dict({"driver": {"netcdf_chunk_cache_bytes": 0}})
+
+    dumped = parsed.to_dict()["driver"]
+    assert dumped["netcdf_chunk_cache_bytes"] == 0
+    assert config.CeceConfig.from_dict({"driver": dumped}).to_dict()["driver"] == dumped
+    unset = config.CeceConfig.from_dict({"driver": {}})
+    assert unset.driver.netcdf_chunk_cache_bytes is None
+    assert "netcdf_chunk_cache_bytes" not in unset.to_dict()["driver"]
+    assert (
+        config.CeceConfig.from_dict({
+            "driver": {"netcdf_chunk_cache_bytes": -1}
+        }).driver.netcdf_chunk_cache_bytes
+        == -1
+    )
+    with pytest.raises(
+        ValueError, match=r"driver\.netcdf_chunk_cache_bytes must be >= 0"
+    ):
+        config.CeceConfig.from_dict({"driver": {"netcdf_chunk_cache_bytes": -2}})
+
+
 def test_output_global_attributes_round_trip():
     parsed = config.CeceConfig.from_dict({
         "output": {

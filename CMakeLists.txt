@@ -633,6 +633,7 @@ add_library(
   src/driver/cece_core_local_time_init.cpp
   src/driver/cece_core_writer_init.cpp
   src/driver/cece_amio_utils.cpp
+  src/driver/cece_netcdf_chunk_cache.cpp
   src/driver/cece_calendar.cpp
   src/driver/cece_time_indexing.cpp
   src/driver/cece_driver_earthaccess.cpp

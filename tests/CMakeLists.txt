@@ -223,6 +223,10 @@ cece_add_gtest(test_memory_probe NO_CECE LINK cece_core)
 # the shared key, and build_regrid_plan returning a published plan's copy.
 cece_add_gtest(test_shared_regrid_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
 
+# The netCDF chunk cache input files are opened with (CECE#202): the scope that
+# sets and restores netCDF's default, and driver.netcdf_chunk_cache_bytes.
+cece_add_gtest(test_netcdf_chunk_cache)
+
 # --- Physics schemes ---------------------------------------------------------
 # FENGSHA Dust Scheme Property Tests
 cece_add_gtest(test_fengsha_properties)

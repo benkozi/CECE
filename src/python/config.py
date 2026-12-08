@@ -967,6 +967,7 @@ class DriverConfig:
     amio_staging_buffer_count: int = 8
     amio_staging_buffer_capacity_bytes: int = 33554432
     amio_prefetch_depth: int = 2
+    netcdf_chunk_cache_bytes: int | None = None
     num_threads: int | None = None
 
     def validate(self) -> None:
@@ -1031,6 +1032,15 @@ class DriverConfig:
             _validate_integer(getattr(self, key), f"driver.{key}")
             if getattr(self, key) < 1:
                 raise ValueError(f"driver.{key} must be >= 1")
+        if self.netcdf_chunk_cache_bytes is not None:
+            _validate_integer(
+                self.netcdf_chunk_cache_bytes, "driver.netcdf_chunk_cache_bytes"
+            )
+            if self.netcdf_chunk_cache_bytes < -1:
+                raise ValueError(
+                    "driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for "
+                    "netCDF's default"
+                )
         if self.num_threads is not None:
             _validate_integer(self.num_threads, "driver.num_threads")
             if self.num_threads < 1:
@@ -1057,6 +1067,7 @@ class DriverConfig:
                 "amio_staging_buffer_count",
                 "amio_staging_buffer_capacity_bytes",
                 "amio_prefetch_depth",
+                "netcdf_chunk_cache_bytes",
                 "num_threads",
             },
             where,
@@ -2034,6 +2045,10 @@ class CeceConfig:
                 "amio_staging_buffer_capacity_bytes": driver.amio_staging_buffer_capacity_bytes,
                 "amio_prefetch_depth": driver.amio_prefetch_depth,
             }
+            if driver.netcdf_chunk_cache_bytes is not None:
+                result["driver"]["netcdf_chunk_cache_bytes"] = (
+                    driver.netcdf_chunk_cache_bytes
+                )
             if driver.num_threads is not None:
                 result["driver"]["num_threads"] = driver.num_threads
         result.update(self._nuopc_section())

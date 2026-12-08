@@ -57,6 +57,7 @@ struct StreamConfig {
     int amio_staging_buffer_count = 8;                  ///< driver-level, validated >= 1
     int amio_staging_buffer_capacity_bytes = 33554432;  ///< driver-level, validated >= 1 (32 MiB)
     int amio_prefetch_depth = 2;                        ///< driver-level, validated >= 1
+    int netcdf_chunk_cache_bytes = 1048576;             ///< driver-level: chunk cache the file is opened with; -1 keeps netCDF's default
 };
 
 /**

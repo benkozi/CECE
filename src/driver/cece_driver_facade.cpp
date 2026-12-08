@@ -28,6 +28,7 @@
 #include "cece/cece_logger.hpp"
 #include "cece/cece_memory_probe.hpp"
 #include "cece/cece_mpi_env.hpp"
+#include "cece/cece_netcdf_chunk_cache.hpp"
 #include "cece/cece_regridder_utils.hpp"
 #include "cece/cece_standalone_writer.hpp"
 #include "cece/cece_string_utils.hpp"
@@ -313,6 +314,7 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
     int amio_staging_buffer_count = 8;
     int amio_staging_buffer_capacity_bytes = 33554432;  // 32 MiB per buffer
     int amio_prefetch_depth = 2;
+    int netcdf_chunk_cache_bytes = io::kDefaultNetcdfChunkCacheBytes;
     conf::Value config_driver = config["driver"];
     if (config_driver) {
         if (config_driver["gridspec_file"]) {
@@ -341,6 +343,13 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
             amio_prefetch_depth = config_driver["amio_prefetch_depth"].as_int();
             if (amio_prefetch_depth < 1) {
                 throw std::invalid_argument("driver.amio_prefetch_depth must be >= 1; got " + std::to_string(amio_prefetch_depth) + ".");
+            }
+        }
+        if (config_driver["netcdf_chunk_cache_bytes"]) {
+            netcdf_chunk_cache_bytes = config_driver["netcdf_chunk_cache_bytes"].as_int();
+            if (netcdf_chunk_cache_bytes < io::kKeepNetcdfChunkCache) {
+                throw std::invalid_argument("driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for netCDF's default; got " +
+                                            std::to_string(netcdf_chunk_cache_bytes) + ".");
             }
         }
     }
@@ -407,6 +416,8 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
                                                               amio_staging_buffer_capacity_bytes, amio_prefetch_depth));
         }
     }
+    // Driver-level and not part of the AMIO manifest, so not an argument of BuildStreamConfig.
+    for (auto& entry : out_configs) entry.second.netcdf_chunk_cache_bytes = netcdf_chunk_cache_bytes;
 }
 
 std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) const {
@@ -614,6 +625,11 @@ AmioHandleSet* CeceDriverOrchestrator::GetOrOpenHandleSet(const std::string& han
         if (mpi_live) {
             amio_set_parent_communicator(MPI_Comm_c2f(MPI_COMM_SELF));
         }
+
+        // Open with the configured netCDF chunk cache; netCDF's own default is back in place when
+        // this candidate's attempt ends. netCDF takes the cache of a file's variables from its
+        // process-wide default at open time.
+        const io::NetcdfDefaultChunkCache chunk_cache_for_open(cfg.netcdf_chunk_cache_bytes);
 
         amio_status_t amio_rc = amio_init_from_string(manifest_content.c_str(), "yaml", &read_core);
         if (amio_rc != AMIO_OK) {

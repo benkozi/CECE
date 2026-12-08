@@ -420,6 +420,14 @@ CeceConfig ParseConfig(const std::string& filename) {
             }
             config.driver_config.amio_prefetch_depth = depth;
         }
+        if (driver["netcdf_chunk_cache_bytes"]) {
+            int bytes = driver["netcdf_chunk_cache_bytes"].as_int();
+            if (bytes < -1) {
+                throw std::invalid_argument("driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for netCDF's default; got " + std::to_string(bytes) +
+                                            ".");
+            }
+            config.driver_config.netcdf_chunk_cache_bytes = bytes;
+        }
         if (driver["num_threads"]) {
             int threads = driver["num_threads"].as_int();
             if (threads < 1) {
