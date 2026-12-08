@@ -967,6 +967,7 @@ class DriverConfig:
     amio_staging_buffer_count: int = 8
     amio_staging_buffer_capacity_bytes: int = 33554432
     amio_prefetch_depth: int = 2
+    amio_staging_max_idle_bytes: int | None = None
     netcdf_chunk_cache_bytes: int | None = None
     num_threads: int | None = None
 
@@ -1027,11 +1028,23 @@ class DriverConfig:
             "amio_worker_threads",
             "amio_staging_buffer_count",
             "amio_staging_buffer_capacity_bytes",
-            "amio_prefetch_depth",
         ):
             _validate_integer(getattr(self, key), f"driver.{key}")
             if getattr(self, key) < 1:
                 raise ValueError(f"driver.{key} must be >= 1")
+        # 0 is a depth: AMIO then reads a record when asked and stages nothing ahead.
+        _validate_integer(self.amio_prefetch_depth, "driver.amio_prefetch_depth")
+        if self.amio_prefetch_depth < 0:
+            raise ValueError("driver.amio_prefetch_depth must be >= 0")
+        if self.amio_staging_max_idle_bytes is not None:
+            _validate_integer(
+                self.amio_staging_max_idle_bytes, "driver.amio_staging_max_idle_bytes"
+            )
+            if self.amio_staging_max_idle_bytes < -1:
+                raise ValueError(
+                    "driver.amio_staging_max_idle_bytes must be >= 0, or -1 to "
+                    "keep all idle staging storage"
+                )
         if self.netcdf_chunk_cache_bytes is not None:
             _validate_integer(
                 self.netcdf_chunk_cache_bytes, "driver.netcdf_chunk_cache_bytes"
@@ -1067,6 +1080,7 @@ class DriverConfig:
                 "amio_staging_buffer_count",
                 "amio_staging_buffer_capacity_bytes",
                 "amio_prefetch_depth",
+                "amio_staging_max_idle_bytes",
                 "netcdf_chunk_cache_bytes",
                 "num_threads",
             },
@@ -2045,6 +2059,10 @@ class CeceConfig:
                 "amio_staging_buffer_capacity_bytes": driver.amio_staging_buffer_capacity_bytes,
                 "amio_prefetch_depth": driver.amio_prefetch_depth,
             }
+            if driver.amio_staging_max_idle_bytes is not None:
+                result["driver"]["amio_staging_max_idle_bytes"] = (
+                    driver.amio_staging_max_idle_bytes
+                )
             if driver.netcdf_chunk_cache_bytes is not None:
                 result["driver"]["netcdf_chunk_cache_bytes"] = (
                     driver.netcdf_chunk_cache_bytes

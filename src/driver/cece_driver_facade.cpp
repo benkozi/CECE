@@ -314,6 +314,7 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
     int amio_staging_buffer_count = 8;
     int amio_staging_buffer_capacity_bytes = 33554432;  // 32 MiB per buffer
     int amio_prefetch_depth = 2;
+    int amio_staging_max_idle_bytes = -1;  // -1: AMIO keeps every released buffer's storage (its default)
     int netcdf_chunk_cache_bytes = io::kDefaultNetcdfChunkCacheBytes;
     conf::Value config_driver = config["driver"];
     if (config_driver) {
@@ -341,8 +342,16 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
         }
         if (config_driver["amio_prefetch_depth"]) {
             amio_prefetch_depth = config_driver["amio_prefetch_depth"].as_int();
-            if (amio_prefetch_depth < 1) {
-                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 1; got " + std::to_string(amio_prefetch_depth) + ".");
+            // 0 is a depth: AMIO then reads a record when it is asked for and stages nothing ahead.
+            if (amio_prefetch_depth < 0) {
+                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 0; got " + std::to_string(amio_prefetch_depth) + ".");
+            }
+        }
+        if (config_driver["amio_staging_max_idle_bytes"]) {
+            amio_staging_max_idle_bytes = config_driver["amio_staging_max_idle_bytes"].as_int();
+            if (amio_staging_max_idle_bytes < -1) {
+                throw std::invalid_argument("driver.amio_staging_max_idle_bytes must be >= 0, or -1 to keep all idle staging storage; got " +
+                                            std::to_string(amio_staging_max_idle_bytes) + ".");
             }
         }
         if (config_driver["netcdf_chunk_cache_bytes"]) {
@@ -417,10 +426,13 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
         }
     }
     // Driver-level and not part of the AMIO manifest, so not an argument of BuildStreamConfig.
-    for (auto& entry : out_configs) entry.second.netcdf_chunk_cache_bytes = netcdf_chunk_cache_bytes;
+    for (auto& entry : out_configs) {
+        entry.second.netcdf_chunk_cache_bytes = netcdf_chunk_cache_bytes;
+        entry.second.amio_staging_max_idle_bytes = amio_staging_max_idle_bytes;
+    }
 }
 
-std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) const {
+std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) {
     // Mirror the exact keys, order, values, newlines, and indentation the
     // legacy inline AdvanceTime writer produced (the `m_file << "backend: ..."`
     // block), just to a string instead of a file, so the resulting manifest is
@@ -435,6 +447,12 @@ std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg
     // instead of growing without limit.  The ceiling is a pure function of
     // amio_staging_buffer_count (already part of HandleKey), so the
     // key <-> manifest-identity invariant is preserved.
+    //
+    // max_idle_bytes is written only when driver.amio_staging_max_idle_bytes
+    // sets a bound (>= 0): AMIO's default, with the key absent, keeps every
+    // released buffer's storage for the next read. With a bound AMIO frees
+    // released buffers' storage, largest first, down to it; 0 leaves an open
+    // file holding no staging memory between reads.
     const long long ceiling_raw = static_cast<long long>(cfg.amio_staging_buffer_count) * 8;
     const int staging_ceiling = static_cast<int>(std::min<long long>(4096, std::max<long long>(cfg.amio_staging_buffer_count, ceiling_raw)));
     m_content << "backend: netcdf4\n"
@@ -443,8 +461,11 @@ std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg
               << "staging_pool:\n"
               << "  buffer_count: " << cfg.amio_staging_buffer_count << "\n"
               << "  buffer_capacity_bytes: " << cfg.amio_staging_buffer_capacity_bytes << "\n"
-              << "  max_buffer_count: " << staging_ceiling << "\n"
-              << "worker_pool:\n"
+              << "  max_buffer_count: " << staging_ceiling << "\n";
+    if (cfg.amio_staging_max_idle_bytes >= 0) {
+        m_content << "  max_idle_bytes: " << cfg.amio_staging_max_idle_bytes << "\n";
+    }
+    m_content << "worker_pool:\n"
               << "  threads: " << cfg.amio_worker_threads << "\n"
               << "prefetch:\n"
               << "  depth: " << cfg.amio_prefetch_depth << "\n"
@@ -523,7 +544,7 @@ std::string CeceDriverOrchestrator::HandleKey(const StreamConfig& cfg) {
     // StreamConfig fields that BuildManifestContent consumes
     // (input_file_path, data_model, amio_worker_threads,
     // amio_staging_buffer_count, amio_staging_buffer_capacity_bytes,
-    // amio_prefetch_depth), so two configs share a HandleKey iff they
+    // amio_prefetch_depth, amio_staging_max_idle_bytes), so two configs share a HandleKey iff they
     // would produce a byte-identical AMIO manifest. data_model here is the
     // resolved pre-open value (identical across ranks). The "|" separator
     // cannot appear in NetCDF file paths, so the concatenation is unambiguous
@@ -531,7 +552,7 @@ std::string CeceDriverOrchestrator::HandleKey(const StreamConfig& cfg) {
     // handle set and one file record count even when mapalgo differs.
     return cfg.input_file_path + "|" + cfg.data_model + "|" + std::to_string(cfg.amio_worker_threads) + "|" +
            std::to_string(cfg.amio_staging_buffer_count) + "|" + std::to_string(cfg.amio_staging_buffer_capacity_bytes) + "|" +
-           std::to_string(cfg.amio_prefetch_depth);
+           std::to_string(cfg.amio_prefetch_depth) + "|" + std::to_string(cfg.amio_staging_max_idle_bytes);
 }
 
 bool CeceDriverOrchestrator::bracket_equal(const RecordBracket& a, const RecordBracket& b) {

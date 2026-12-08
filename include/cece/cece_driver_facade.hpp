@@ -56,7 +56,8 @@ struct StreamConfig {
     int amio_worker_threads = 1;                        ///< driver-level, validated >= 1
     int amio_staging_buffer_count = 8;                  ///< driver-level, validated >= 1
     int amio_staging_buffer_capacity_bytes = 33554432;  ///< driver-level, validated >= 1 (32 MiB)
-    int amio_prefetch_depth = 2;                        ///< driver-level, validated >= 1
+    int amio_prefetch_depth = 2;                        ///< driver-level, validated >= 0; 0 reads on demand, no look-ahead
+    int amio_staging_max_idle_bytes = -1;               ///< driver-level: storage AMIO keeps on released buffers; -1 keeps all
     int netcdf_chunk_cache_bytes = 1048576;             ///< driver-level: chunk cache the file is opened with; -1 keeps netCDF's default
 };
 
@@ -262,8 +263,9 @@ class CeceDriverOrchestrator {
     // Build the in-memory AMIO manifest YAML for one stream, byte-for-byte
     // identical to the manifest the legacy inline AdvanceTime code wrote to
     // disk (same keys, same order, same values), just returned as a string
-    // instead of written to a file (Req 2.3, 2.5, 2.6).
-    std::string BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) const;
+    // instead of written to a file (Req 2.3, 2.5, 2.6). Static: it reads only
+    // its arguments, and tests call it through StreamConfigTestAccess.
+    static std::string BuildManifestContent(const StreamConfig& cfg, const std::string& data_model);
 
     // Compute the file/manifest-scoped identity key for a given StreamConfig.
     // The key concatenates exactly the StreamConfig fields that

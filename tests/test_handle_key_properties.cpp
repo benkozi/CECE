@@ -45,6 +45,14 @@
  *   independent fields BuildManifestContent consumes, and the derived ceiling
  *   is identical whenever the six are (TestManifest reproduces the formula).
  *
+ *   A seventh field joined them with ufs-community/CECE#202:
+ *     - amio_staging_max_idle_bytes         (rendered as `max_idle_bytes:` when
+ *                                            >= 0; -1, the default, leaves the
+ *                                            line out)
+ *   HandleKey appends it after prefetch_depth, TestManifest writes the line
+ *   under the same rule, and every property below treats it as a key field,
+ *   so "the six fields" in the text that follows now reads as these seven.
+ *
  * **Validates: Requirements 11.1, 11.2, 11.3**
  */
 
@@ -100,8 +108,12 @@ std::string TestManifest(const StreamConfig& cfg) {
               << "staging_pool:\n"
               << "  buffer_count: " << cfg.amio_staging_buffer_count << "\n"
               << "  buffer_capacity_bytes: " << cfg.amio_staging_buffer_capacity_bytes << "\n"
-              << "  max_buffer_count: " << ceiling << "\n"
-              << "worker_pool:\n"
+              << "  max_buffer_count: " << ceiling << "\n";
+    // Written only when a bound is set (>= 0); -1 keeps AMIO's default and the key stays out.
+    if (cfg.amio_staging_max_idle_bytes >= 0) {
+        m_content << "  max_idle_bytes: " << cfg.amio_staging_max_idle_bytes << "\n";
+    }
+    m_content << "worker_pool:\n"
               << "  threads: " << cfg.amio_worker_threads << "\n"
               << "prefetch:\n"
               << "  depth: " << cfg.amio_prefetch_depth << "\n"
@@ -135,6 +147,7 @@ RC_GTEST_PROP(HandleKeyProperty, Property4_ManifestEqualImpliesKeyEqual, ()) {
     b.amio_staging_buffer_count = a.amio_staging_buffer_count;
     b.amio_staging_buffer_capacity_bytes = a.amio_staging_buffer_capacity_bytes;
     b.amio_prefetch_depth = a.amio_prefetch_depth;
+    b.amio_staging_max_idle_bytes = a.amio_staging_max_idle_bytes;
 
     // Precondition sanity: the manifests really are byte-identical here.
     RC_ASSERT(TestManifest(a) == TestManifest(b));
@@ -178,6 +191,7 @@ RC_GTEST_PROP(HandleKeyProperty, Property4_KeyEqualImpliesManifestEqual, ()) {
     b.amio_staging_buffer_count = a.amio_staging_buffer_count;
     b.amio_staging_buffer_capacity_bytes = a.amio_staging_buffer_capacity_bytes;
     b.amio_prefetch_depth = a.amio_prefetch_depth;
+    b.amio_staging_max_idle_bytes = a.amio_staging_max_idle_bytes;
 
     // The antecedent of the reverse direction now holds by construction.
     RC_ASSERT(HandleKeyTestAccess::Key(a) == HandleKeyTestAccess::Key(b));
