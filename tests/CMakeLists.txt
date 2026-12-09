@@ -232,6 +232,9 @@ cece_add_gtest(test_amio_read_memory_settings MAIN MPI_KOKKOS PROPERTIES PROCESS
 # A regrid plan whose weights are relative to the source window they use (CECE#202): the record a
 # plan applies to and its per-source-cell arrays have the window's size, not the source grid's.
 cece_add_gtest(test_window_relative_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+# Preparing only the part of a rectilinear source a host block can touch (CECE#202): the cells made
+# from the source's axes are the whole grid's, and a plan generated from them is the whole grid's.
+cece_add_gtest(test_source_window_mesh MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
 
 # --- Physics schemes ---------------------------------------------------------
 # FENGSHA Dust Scheme Property Tests

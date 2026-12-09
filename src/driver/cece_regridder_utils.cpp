@@ -7,6 +7,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <axis/detail/regular_grid_detector.hpp>
 #include <axis/topology/mesh_builder.hpp>
 #include <bit>
 #include <cctype>
@@ -1217,7 +1218,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                        const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const std::string& src_gridspec_file,
                        const std::string& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings,
                        const GeometrySettings& destination_settings, const std::vector<double>* corner_lon, const std::vector<double>* corner_lat,
-                       SharedRegridPlans* shared) {
+                       SharedRegridPlans* shared, const RegridBuildOptions& options) {
     plan = RegridPlan{};
     if (shared != nullptr) {
         shared->last_key.clear();
@@ -1261,8 +1262,18 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
         }
     }
     const auto source_geometry_owner = std::make_shared<const GridGeometry>(loaded_source);
-    const PreparedGeometry prepared_source = prepare_grid_geometry(source_geometry_owner, source_geometry_settings);
-    const bool source_has_prepared_cells = prepared_source.cells.has_value();
+    // A rectilinear source is described by its axes: what its cells are, with
+    // no mesh of them (cece_source_window.hpp). The weights are then generated
+    // from the cells this band can touch alone (CECE#202). Any other source is
+    // prepared whole, and only when something needs it.
+    const std::optional<RectilinearSource> rectilinear =
+        options.cut_source_to_block ? rectilinear_source(loaded_source, source_geometry_settings) : std::nullopt;
+    std::optional<PreparedGeometry> prepared_source_storage;
+    const auto prepared_source = [&]() -> const PreparedGeometry& {
+        if (!prepared_source_storage) prepared_source_storage = prepare_grid_geometry(source_geometry_owner, source_geometry_settings);
+        return *prepared_source_storage;
+    };
+    const bool source_has_prepared_cells = rectilinear ? rectilinear->has_cells : prepared_source().cells.has_value();
     GeometrySettings prepared_destination_settings = destination_settings;
     prepared_destination_settings.gridspec_file = dst_gridspec_file;
     plan.file_nx = loaded_source.nx;
@@ -1272,6 +1283,19 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
     // Memory of this rank at the stages of the build, while each stage's
     // structures are alive (debug level only; cece_memory_probe.hpp).
     cece::LogMemory("plan stage=source_geometry src=" + std::to_string(plan.file_nx) + "x" + std::to_string(plan.file_ny));
+    // The window the weights use, with a fingerprint of the weights that two
+    // builds of the same plan can be compared by (debug level only).
+    const auto log_window = [&plan](bool relative) {
+        if (!cece::MemoryLoggingEnabled()) return;
+        const RegridPlanFingerprint fingerprint = regrid_plan_fingerprint(plan);
+        std::ostringstream weight_sum;
+        weight_sum.precision(17);
+        weight_sum << fingerprint.weight_sum;
+        cece::LogMemory("plan stage=window rows=" + std::to_string(plan.src_rows) + " cols=" + std::to_string(plan.record_cols()) +
+                        " relative=" + (relative ? "1" : "0") + " source_cut=" + (plan.source_cut ? "1" : "0") +
+                        " source_cells_built=" + std::to_string(plan.source_cells_built) + " nnz=" + std::to_string(fingerprint.nnz) +
+                        " cell_sum=" + std::to_string(fingerprint.source_cell_sum) + " weight_sum=" + weight_sum.str());
+    };
 
     {
         double min_lon = *std::min_element(src_lons.begin(), src_lons.end());
@@ -1409,14 +1433,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
         destination_geometry.center_lat = target_lats;
         const auto validated_request = validate_regrid_prerequisites(source_geometry, destination_geometry, method_settings, j0, j1);
 
-        axis::solver::SampleGrid source_samples, destination_samples;
-        source_samples.positions = Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>("source_samples", source_count, 2);
-        source_samples.nx = plan.file_nx;
-        source_samples.ny = plan.file_ny;
-        for (std::size_t k = 0; k < source_count; ++k) {
-            source_samples.positions(k, 0) = src_lons.size() == source_count ? src_lons[k] : src_lons[k % plan.file_nx];
-            source_samples.positions(k, 1) = src_lats.size() == source_count ? src_lats[k] : src_lats[k / plan.file_nx];
-        }
+        axis::solver::SampleGrid destination_samples;
         destination_samples.positions = Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>("destination_samples", destination_count, 2);
         destination_samples.nx = nband > 0 ? static_cast<std::size_t>(nx) : 0;
         destination_samples.ny = nband > 0 ? static_cast<std::size_t>(nband) : 0;
@@ -1456,20 +1473,80 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
         }
         sample_config.norm_type = axis::solver::NormType::DstArea;
         sample_config.unmapped = axis::solver::UnmappedAction::Ignore;
+
+        // The source samples: for nearest neighbor on a rectilinear source,
+        // the centers one of the band's points can be nearest to, else every
+        // center. (Bilinear and bicubic stencils are located on the whole
+        // structured source.)
+        if (rectilinear && validated_request.settings.method == RegridMethod::Nearest && destination_count > 0) {
+            const double* destination_lon = destination_samples.positions.data();
+            const SourceCellBox box = source_box_for_points(*rectilinear, destination_lon, destination_lon + destination_count, destination_count);
+            if (!box.empty() && !box.is_whole(plan.file_nx, plan.file_ny)) {
+                axis::solver::SampleGrid box_samples;
+                const std::size_t box_columns = box.columns.size();
+                box_samples.positions = Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>("source_box_samples", box.cells(), 2);
+                box_samples.nx = box_columns;
+                box_samples.ny = static_cast<std::size_t>(box.rows);
+                for (int r = 0; r < box.rows; ++r) {
+                    for (std::size_t c = 0; c < box_columns; ++c) {
+                        const std::size_t k = static_cast<std::size_t>(r) * box_columns + c;
+                        box_samples.positions(k, 0) = src_lons[static_cast<std::size_t>(box.columns[c])];
+                        box_samples.positions(k, 1) = src_lats[static_cast<std::size_t>(box.j0 + r)];
+                    }
+                }
+                cece::LogMemory("plan stage=source_samples cells=" + std::to_string(box.cells()) + " of " + std::to_string(source_count) +
+                                " cut=1 rows=" + std::to_string(box.rows) + " cols=" + std::to_string(box_columns));
+                auto box_matrix = axis::solver::WeightGenerator::generate_from_samples(box_samples, destination_samples,
+                                                                                       axis::topology::CoordinateSystem::SphericalDeg, sample_config);
+                if (box_matrix.nnz() > 0 && source_box_ring_is_unused(*rectilinear, box, box_matrix.factor_col().data_handle(), box_matrix.nnz())) {
+                    plan.matrix = std::move(box_matrix);
+                    plan.matrix.to_csr();
+                    plan.built = true;
+                    plan.source_cut = true;
+                    plan.source_cells_built = box.cells();
+                    cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) +
+                                    " dst_cells=" + std::to_string(destination_count));
+                    // A nearest-neighbor plan of the whole grid marks every source cell as used, with no area.
+                    if (!make_plan_window_relative(plan, box, *rectilinear, UntouchedSourceCell{1.0, false}))
+                        throw std::logic_error(
+                            "build_regrid_plan: the nearest-neighbor weights are not over the source box they were generated from");
+                    CECE_LOG_DEBUG("[DRIVER] source cut to the band: nearest-neighbor weights from " + std::to_string(box.cells()) + " of " +
+                                   std::to_string(source_count) + " source centers (rows [" + std::to_string(box.j0) + "," +
+                                   std::to_string(box.j0 + box.rows) + "), " + std::to_string(box_columns) + " columns)");
+                    log_window(true);
+                    return true;
+                }
+                CECE_LOG_INFO("[DRIVER] the source box of a nearest-neighbor plan was too small or mapped nothing (" + std::to_string(box.cells()) +
+                              " centers); generating from the whole source grid");
+            }
+        }
+
+        axis::solver::SampleGrid source_samples;
+        source_samples.positions = Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace>("source_samples", source_count, 2);
+        source_samples.nx = plan.file_nx;
+        source_samples.ny = plan.file_ny;
+        for (std::size_t k = 0; k < source_count; ++k) {
+            source_samples.positions(k, 0) = src_lons.size() == source_count ? src_lons[k] : src_lons[k % plan.file_nx];
+            source_samples.positions(k, 1) = src_lats.size() == source_count ? src_lats[k] : src_lats[k / plan.file_nx];
+        }
+        cece::LogMemory("plan stage=source_samples cells=" + std::to_string(source_count) + " of " + std::to_string(source_count) + " cut=0");
         plan.matrix = axis::solver::WeightGenerator::generate_from_samples(source_samples, destination_samples,
                                                                            axis::topology::CoordinateSystem::SphericalDeg, sample_config);
         plan.matrix.to_csr();
         plan.built = true;
+        plan.source_cells_built = source_count;
+        cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) + " dst_cells=" + std::to_string(destination_count));
         // The source window the samples reference, and the weights relative to it.
-        (void)make_plan_window_relative(plan);
+        const bool sample_window_relative = make_plan_window_relative(plan);
+        log_window(sample_window_relative);
         return true;
     }
 
     if (nband <= 0) {
         // An empty rank still loads and assesses the complete endpoint
         // geometry. It merely skips local weight generation.
-        auto source_mesh =
-            prepared_source.cells ? *prepared_source.cells : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
+        auto source_mesh = prepared_source().cells ? *prepared_source().cells
+                                                   : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
         auto destination_mesh =
             (destination_has_gridspec || destination_has_named_grid || prepared_destination_settings.reconstruction != ReconstructionModel::None)
                 ? *build_prepared_destination_geometry()->supplied_cells
@@ -1493,11 +1570,8 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
         return true;
     }
 
-    // A. Build the (global) source mesh and the rank-local destination sub-mesh.
-    auto src_mesh =
-        prepared_source.cells ? *prepared_source.cells : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
-    cece::LogMemory("plan stage=source_mesh cells=" + std::to_string(src_mesh.n_cells()));
-
+    // A. Build the rank-local destination sub-mesh, then the source mesh (the
+    // part of a rectilinear source the sub-mesh can touch, else the whole).
     const bool curvilinear_target = (target_lons.size() == static_cast<size_t>(nx) * ny && ny > 1);
 
     std::vector<double> band_lons;
@@ -1590,6 +1664,41 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                    : build_prepared_destination_band();
     }();
 
+    // The source mesh. For a first-order conservative plan on a rectilinear
+    // source it has the cells the destination sub-mesh can overlap and no
+    // others, each with the corners and area it has in the mesh of the whole
+    // grid (CECE#202: at 0.1 degree the whole mesh is 6.48 million cells on
+    // every rank). Any other source, and a box that turns out too small, is
+    // meshed whole.
+    //
+    // So is the source of a destination that is itself a latitude-longitude
+    // lattice with great-circle metadata (a host block on a regular grid):
+    // AXIS then computes rectangle overlaps from the two lattices instead of
+    // clipping cell against cell, and a part of the source that is not one
+    // lattice would send it to the clipper, with other weights. A destination
+    // of constant-latitude strips is overlaid cell by cell, and one of general
+    // quadrilaterals (a cubed-sphere block) is clipped cell by cell: for both
+    // the cells of the box give what the whole mesh gives.
+    const auto destination_takes_cells = [&dst_mesh]() {
+        const auto geometry = dst_mesh.geometry_metadata();
+        if (geometry.boundary_model == axis::topology::BoundaryModel::ConstantLatitude &&
+            geometry.area_model == axis::topology::AreaModel::ConstantLatitudeStrip)
+            return true;
+        return !axis::detail::detect_regular_grid(dst_mesh).is_regular && !axis::detail::detect_rectilinear_grid(dst_mesh).is_rectilinear;
+    };
+    const auto whole_source_mesh = [&]() {
+        return prepared_source().cells ? *prepared_source().cells
+                                       : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
+    };
+    const std::size_t whole_source_cells = static_cast<std::size_t>(plan.file_nx) * static_cast<std::size_t>(plan.file_ny);
+    SourceCellBox source_box;
+    if (rectilinear && rectilinear->has_cells && method_settings.method == RegridMethod::Conservative1 && destination_takes_cells())
+        source_box = source_box_for_cells(*rectilinear, dst_mesh);
+    auto src_mesh = source_box.empty() ? whole_source_mesh() : build_source_box_mesh(*rectilinear, source_box);
+    cece::LogMemory(
+        "plan stage=source_mesh cells=" + std::to_string(src_mesh.n_cells()) + " of " + std::to_string(whole_source_cells) +
+        (source_box.empty() ? " cut=0" : " cut=1 rows=" + std::to_string(source_box.rows) + " cols=" + std::to_string(source_box.columns.size())));
+
     // Stage 2: assess the fully prepared source and destination snapshots. Mesh
     // construction above does not depend on the selected interpolation method;
     // no weights exist until this check succeeds.
@@ -1636,7 +1745,36 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
 
     // C. Generate the sparse weight matrix once and convert to CSR for fast apply.
     plan.matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src_mesh, dst_mesh, regrid_cfg);
+    if (!source_box.empty()) {
+        // Weights over the box's cells. They are complete when none of them
+        // uses the box's outer ring; they are then renumbered straight to the
+        // window they use.
+        if (plan.matrix.nnz() > 0 && source_box_ring_is_unused(*rectilinear, source_box, plan.matrix.factor_col().data_handle(), plan.matrix.nnz())) {
+            plan.matrix.to_csr();
+            cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) + " dst_cells=" + std::to_string(dst_mesh.n_cells()));
+            plan.built = true;
+            plan.source_cut = true;
+            plan.source_cells_built = source_box.cells();
+            if (!make_plan_window_relative(plan, source_box, *rectilinear))
+                throw std::logic_error("build_regrid_plan: the weights are not over the source box they were generated from");
+            CECE_LOG_INFO("[DRIVER] band-scoped read window: source rows [" + std::to_string(plan.src_j0) + "," +
+                          std::to_string(plan.src_j0 + plan.src_rows) + ") of " + std::to_string(plan.file_ny) + ", columns [" +
+                          std::to_string(plan.record_i0()) + "," + std::to_string(plan.record_i0() + plan.record_cols()) + ") of " +
+                          std::to_string(plan.file_nx) + ", weights relative to the window, generated from " + std::to_string(source_box.cells()) +
+                          " of " + std::to_string(whole_source_cells) + " source cells (dst band [" + std::to_string(j0) + "," + std::to_string(j1) +
+                          "))");
+            log_window(true);
+            return true;
+        }
+        CECE_LOG_INFO("[DRIVER] the source box of a conservative plan was too small or overlapped nothing (" + std::to_string(source_box.cells()) +
+                      " cells); generating from the whole source grid");
+        src_mesh = whole_source_mesh();
+        cece::LogMemory("plan stage=source_mesh cells=" + std::to_string(src_mesh.n_cells()) + " of " + std::to_string(whole_source_cells) +
+                        " cut=0");
+        plan.matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src_mesh, dst_mesh, regrid_cfg);
+    }
     plan.matrix.to_csr();
+    plan.source_cells_built = src_mesh.n_cells();
     cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) + " dst_cells=" + std::to_string(dst_mesh.n_cells()));
 
     // Source window (band-scoped reads): the exact rows and columns of the
@@ -1662,8 +1800,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                       std::to_string(plan.file_nx) + (window_relative ? ", weights relative to the window" : ", weights over the whole grid") +
                       " (dst band [" + std::to_string(j0) + "," + std::to_string(j1) + "))");
     }
-    cece::LogMemory("plan stage=window rows=" + std::to_string(plan.src_rows) + " cols=" + std::to_string(plan.record_cols()) +
-                    " relative=" + (window_relative ? "1" : "0"));
+    log_window(window_relative);
 
     return true;
 }
@@ -1834,6 +1971,104 @@ bool make_plan_window_relative(RegridPlan& plan) {
     plan.matrix = std::move(windowed);  // releases the whole grid's arrays
     plan.window_relative = true;
     return true;
+}
+
+bool make_plan_window_relative(RegridPlan& plan, const SourceCellBox& numbered_over, const RectilinearSource& source,
+                               const UntouchedSourceCell& untouched) {
+    if (!plan.built || plan.identity || plan.window_relative || plan.file_nx != source.nx || plan.file_ny != source.ny) return false;
+    const std::size_t nnz = plan.matrix.nnz();
+    const std::size_t box_cells = numbered_over.cells();
+    const std::size_t box_columns = numbered_over.columns.size();
+    if (nnz == 0 || box_cells == 0 || plan.matrix.n_src() != box_cells || plan.matrix.has_linear_reconstruction()) return false;
+    if (numbered_over.j0 < 0 || numbered_over.j0 + numbered_over.rows > plan.file_ny) return false;
+    for (const int column : numbered_over.columns)
+        if (column < 0 || column >= plan.file_nx) return false;
+
+    // The rows and columns of the source GRID the weights reference.
+    const axis::index_t* factor_col = plan.matrix.factor_col().data_handle();
+    int row_first = plan.file_ny, row_last = -1, col_first = plan.file_nx, col_last = -1;
+    for (std::size_t k = 0; k < nnz; ++k) {
+        const auto cell = static_cast<long long>(factor_col[k]);
+        if (cell < 0 || static_cast<std::size_t>(cell) >= box_cells) return false;
+        const int row = numbered_over.j0 + static_cast<int>(static_cast<std::size_t>(cell) / box_columns);
+        const int col = numbered_over.columns[static_cast<std::size_t>(cell) % box_columns];
+        row_first = std::min(row_first, row);
+        row_last = std::max(row_last, row);
+        col_first = std::min(col_first, col);
+        col_last = std::max(col_last, col);
+    }
+    plan.src_j0 = row_first;
+    plan.src_rows = row_last - row_first + 1;
+    plan.src_i0 = col_first;
+    plan.src_cols = col_last - col_first + 1;
+
+    // The same weights over the window's cells. Both numberings follow the
+    // grid's own order, so the CSR rows keep the order they have in a plan
+    // generated from the whole grid.
+    const int rows = plan.src_rows;
+    const int cols = plan.src_cols;
+    const std::size_t window_cells = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const auto& boxed = plan.matrix;
+    Kokkos::View<axis::index_t*, Kokkos::HostSpace> window_col(Kokkos::view_alloc(Kokkos::WithoutInitializing, "window_factor_col"), nnz);
+    for (std::size_t k = 0; k < nnz; ++k) {
+        const auto cell = static_cast<std::size_t>(factor_col[k]);
+        const int row = numbered_over.j0 + static_cast<int>(cell / box_columns) - row_first;
+        const int col = numbered_over.columns[cell % box_columns] - col_first;
+        window_col(k) = static_cast<axis::index_t>(static_cast<long long>(row) * cols + col);
+    }
+    // Per-source-cell arrays (fractions, areas) of the window. A window cell
+    // that is not in the box (between the two runs of a block on the seam) is
+    // touched by no weight.
+    std::vector<int> box_column(static_cast<std::size_t>(plan.file_nx), -1);
+    for (std::size_t c = 0; c < box_columns; ++c) box_column[static_cast<std::size_t>(numbered_over.columns[c])] = static_cast<int>(c);
+    const auto to_window = [&](const Kokkos::View<double*, Kokkos::HostSpace>& values, const std::string& label, bool area) {
+        if (values.extent(0) != box_cells) return values;
+        Kokkos::View<double*, Kokkos::HostSpace> part(Kokkos::view_alloc(Kokkos::WithoutInitializing, label), window_cells);
+        for (int j = 0; j < rows; ++j) {
+            const int grid_row = row_first + j;
+            const std::size_t box_row = static_cast<std::size_t>(grid_row - numbered_over.j0) * box_columns;
+            const std::size_t part_row = static_cast<std::size_t>(j) * cols;
+            for (int i = 0; i < cols; ++i) {
+                const int grid_col = col_first + i;
+                const int in_box = box_column[static_cast<std::size_t>(grid_col)];
+                if (in_box >= 0)
+                    part(part_row + i) = values(box_row + static_cast<std::size_t>(in_box));
+                else if (area)
+                    part(part_row + i) = untouched.area_of_cell && source.has_cells ? source.cell_area(grid_col, grid_row) : 0.0;
+                else
+                    part(part_row + i) = untouched.fraction;
+            }
+        }
+        return part;
+    };
+    axis::solver::InterpolationMatrix<Kokkos::HostSpace> windowed(
+        boxed.factor_list_view(), boxed.factor_row_view(), window_col, to_window(boxed.frac_a_view(), "window_frac_a", false), boxed.frac_b_view(),
+        to_window(boxed.area_a_view(), "window_area_a", true), boxed.area_b_view(), window_cells, boxed.n_dst());
+    windowed.to_csr();
+    plan.matrix = std::move(windowed);  // releases the box's arrays
+    plan.window_relative = true;
+    return true;
+}
+
+RegridPlanFingerprint regrid_plan_fingerprint(const RegridPlan& plan) {
+    RegridPlanFingerprint fingerprint;
+    if (!plan.built || plan.identity) return fingerprint;
+    fingerprint.nnz = plan.matrix.nnz();
+    if (fingerprint.nnz == 0) return fingerprint;
+    const axis::index_t* factor_col = plan.matrix.factor_col().data_handle();
+    const double* factor = plan.matrix.factor_list().data_handle();
+    const bool relative = plan.window_relative && plan.src_cols > 0;
+    for (std::size_t k = 0; k < fingerprint.nnz; ++k) {
+        auto cell = static_cast<std::uint64_t>(factor_col[k]);
+        if (relative) {
+            const auto cols = static_cast<std::uint64_t>(plan.src_cols);
+            cell = (static_cast<std::uint64_t>(plan.src_j0) + cell / cols) * static_cast<std::uint64_t>(plan.file_nx) +
+                   static_cast<std::uint64_t>(plan.src_i0) + cell % cols;
+        }
+        fingerprint.source_cell_sum += cell;
+        fingerprint.weight_sum += factor[k];
+    }
+    return fingerprint;
 }
 
 bool apply_regrid_plan_to_record(const RegridPlan& plan, const double* record, std::size_t record_size, int nx, std::vector<double>& local_dst) {

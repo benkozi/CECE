@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <axis/axis.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "cece/cece_grid_geometry.hpp"
+#include "cece/cece_source_window.hpp"
 
 namespace cece::io {
 
@@ -120,6 +122,14 @@ struct RegridPlan {
     /// whose reconstruction reaches source cells outside the window, and any
     /// plan assembled by hand).
     bool window_relative = false;
+    /// How much of the source the weights were generated from: the cells of the
+    /// source mesh (conservative) or the source samples (nearest neighbor)
+    /// build_regrid_plan prepared. With `source_cut` they are the cells the
+    /// destination can touch (cece_source_window.hpp), otherwise the whole grid.
+    /// Zero for a plan without generated weights (identity, an empty band, a
+    /// copy of a published plan keeps the publisher's values).
+    std::size_t source_cells_built = 0;
+    bool source_cut = false;
     std::uint64_t source_geometry_revision = 0;  ///< fingerprint of the loaded source snapshot
     bool identity = false;                       ///< copy source cells directly; no AXIS weights are applied
     bool built = false;                          ///< true once weights are generated
@@ -199,10 +209,19 @@ bool publish_regrid_plan_if_ready(bool all_ranks_ready, const std::string& key, 
 bool same_spherical_grid_coordinates(int nx, int ny, const std::vector<double>& source_lons, const std::vector<double>& source_lats,
                                      const std::vector<double>& target_lons, const std::vector<double>& target_lats, double tolerance = 1.0e-10);
 
+/// How build_regrid_plan prepares the source.
+struct RegridBuildOptions {
+    /// Prepare only the part of a rectilinear source the destination can touch
+    /// (cece_source_window.hpp) instead of the whole grid. Off, every source
+    /// is prepared whole, which is what the equivalence tests compare with.
+    bool cut_source_to_block = true;
+};
+
 /// Build the interpolation weights for a rank-local destination row band
 /// [j0, j1). Reads the source `lon`/`lat` coordinate variables from the open
-/// AMIO dataset to construct the (global) source mesh, builds the destination
-/// sub-mesh for the band, and generates the sparse weight matrix.
+/// AMIO dataset, prepares the source (the cells the band can touch for a
+/// rectilinear source, else the whole grid), builds the destination sub-mesh
+/// for the band, and generates the sparse weight matrix.
 ///
 /// @return true on success; geometry and prerequisite failures throw RegridError.
 /// `corner_lon`/`corner_lat`, when given, are the explicit destination corners of a host block
@@ -215,7 +234,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                        const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const std::string& src_gridspec_file,
                        const std::string& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings = {},
                        const GeometrySettings& destination_settings = {}, const std::vector<double>* corner_lon = nullptr,
-                       const std::vector<double>* corner_lat = nullptr, SharedRegridPlans* shared = nullptr);
+                       const std::vector<double>* corner_lat = nullptr, SharedRegridPlans* shared = nullptr, const RegridBuildOptions& options = {});
 
 /// Apply a previously built plan to one source field snapshot, producing the
 /// rank-local destination slice `local_dst` of size nx * (j1 - j0), laid out
@@ -239,6 +258,35 @@ bool apply_regrid_plan(const RegridPlan& plan, size_t time_offset, bool is_float
 /// Leaves the plan as it is, and returns false, when it is not built, has no
 /// weights, carries a linear reconstruction, or uses the whole grid.
 bool make_plan_window_relative(RegridPlan& plan);
+
+/// What a plan generated from the whole grid holds for a source cell that no weight touches.
+struct UntouchedSourceCell {
+    double fraction = 0.0;     ///< the fraction such a cell has: 0 in a conservative plan, 1 in a nearest-neighbor plan
+    bool area_of_cell = true;  ///< its area is the cell's (conservative); false: zero (samples have no area)
+};
+
+/// The same for a plan whose weights were generated over a box of the source
+/// grid (`numbered_over`, see SourceCellBox) instead of the whole grid: the
+/// weights are renumbered from the box to the window they use, which lies
+/// inside the box except that its columns are one interval that does not wrap.
+/// Window cells outside the box (between the two runs of a block on the seam)
+/// are touched by no weight and get the fraction and area such a cell has in a
+/// plan generated from the whole grid (`untouched`). Always
+/// renumbers, also when the window is the whole grid. Returns false when the
+/// matrix is not over the box's cells.
+bool make_plan_window_relative(RegridPlan& plan, const SourceCellBox& numbered_over, const RectilinearSource& source,
+                               const UntouchedSourceCell& untouched = {});
+
+/// A fingerprint of a built plan's weights for comparing two builds of the
+/// same plan (debug records): the number of weights, the sum of the source
+/// cells they reference, numbered over the whole source grid whatever the
+/// plan's own numbering is, and the sum of the weights.
+struct RegridPlanFingerprint {
+    std::size_t nnz = 0;
+    std::uint64_t source_cell_sum = 0;
+    double weight_sum = 0.0;
+};
+RegridPlanFingerprint regrid_plan_fingerprint(const RegridPlan& plan);
 
 /// Apply a plan to one level of a record in the plan's own geometry
 /// (plan.record_rows() x plan.record_cols(), row-major), producing the same
