@@ -927,7 +927,11 @@ bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, con
     // conditions the full AssembleBandField applies; those are enforced
     // by the write-back half (WriteBandToImport).
     const bool positive_dimensions = file_nx > 0 && file_ny > 0 && field_nlev > 0 && nx_ > 0 && ny_ > 0;
-    const size_t source_spatial = positive_dimensions ? static_cast<size_t>(file_nx) * file_ny : 0;
+    // One level of the source record: the plan's source window when its
+    // weights are relative to it, the whole source grid otherwise.
+    const size_t source_spatial = !positive_dimensions   ? 0
+                                  : plan.window_relative ? plan.record_cells()
+                                                         : static_cast<size_t>(file_nx) * static_cast<size_t>(file_ny);
     const size_t expected_source_size = positive_dimensions ? static_cast<size_t>(field_nlev) * source_spatial : 0;
     const bool local_source_ready = positive_dimensions && plan.built && plan.file_nx == file_nx && plan.file_ny == file_ny &&
                                     plan.j0 == expected_j0 && plan.j1 == expected_j1 && source.size() == expected_source_size;
@@ -1009,7 +1013,9 @@ bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, con
         bool local_regrid_succeeded = false;
         try {
             local_regrid_succeeded =
-                cece::io::apply_regrid_plan(plan, /*time_offset=*/0, /*is_float=*/false, source_layer, file_nx, file_ny, nx_, band_scratch);
+                plan.window_relative
+                    ? cece::io::apply_regrid_plan_to_record(plan, source_layer, source_spatial, nx_, band_scratch)
+                    : cece::io::apply_regrid_plan(plan, /*time_offset=*/0, /*is_float=*/false, source_layer, file_nx, file_ny, nx_, band_scratch);
         } catch (const std::exception& error) {
             failure_detail = "regrid weight application threw an exception: " + std::string(error.what());
         } catch (...) {
@@ -1734,43 +1740,35 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     // AMIO removes the CF time dimension, but any remaining dimensions
                     // before [lat, lon] are preserved as per-variable levels.
                     //
-                    // Band-scoped read: when the plan carries an exact source-row
-                    // window (build_regrid_plan derives it from the weight matrix's
-                    // column range) and the variable's per-timestep shape is known
-                    // (amio_describe), the on-disk fetch is restricted to rows
-                    // [src_j0, src_j0 + src_rows). Without this every rank pulls the
-                    // WHOLE global record from shared storage and discards all but
-                    // its band's footprint -- nranks-fold replicated IO that made
-                    // the 16-rank run slower than serial. The windowed payload is
-                    // scattered into a GLOBAL-geometry buffer below, so
-                    // RegridToBandBuffer / apply_regrid_plan (which index the source
-                    // globally) and their size gates are unchanged; rows outside the
-                    // window are provably never referenced (the window spans
-                    // min..max matrix column) and stay zero-filled.
+                    // Band-scoped read: when the plan carries an exact source
+                    // window (build_regrid_plan derives it from the weight
+                    // matrix's columns) and the variable's per-timestep shape is
+                    // known (amio_describe), the on-disk fetch is restricted to
+                    // that window. Without this every rank pulls the WHOLE
+                    // global record from shared storage and discards all but its
+                    // band's footprint -- nranks-fold replicated IO that made
+                    // the 16-rank run slower than serial.
+                    //
+                    // The values land in the record the plan applies to
+                    // (fill_plan_record). For a plan whose weights are relative
+                    // to the window that record IS the window (CECE#202): no
+                    // buffer of the whole source grid is allocated for a read.
+                    // For a plan numbered over the whole grid (a second-order
+                    // conservative plan) the rows read are placed in a record of
+                    // the whole grid, whose other rows are provably never
+                    // referenced and stay zero. slab_nx / slab_ny are the
+                    // dimensions of the source GRID either way: the regrid's
+                    // gates compare them across ranks.
                     auto read_slab = [&](int t_idx, std::vector<double>& out, int& slab_nx, int& slab_ny) -> bool {
                         Kokkos::Profiling::ScopedRegion read_region("CECE::Read");
                         cece::LogMemory("read begin " + mem_label + " record=" + std::to_string(t_idx));
                         amio_view_handle slab_view = nullptr;
                         amio_bbox_t bbox{};
-                        const int fny_global_full = have_shape && var_shape.rank >= 2 ? static_cast<int>(var_shape.extents[var_shape.rank - 2]) : 0;
-                        const int fnx_global_full = have_shape && var_shape.rank >= 2 ? static_cast<int>(var_shape.extents[var_shape.rank - 1]) : 0;
-                        // Only use the row window when describe() agrees with the
+                        // Only use the window when describe() agrees with the
                         // dimensions used to build the plan. Some backends expose
                         // a non-row-addressable view shape; those safely use the
                         // full-record path instead.
-                        bool use_window = have_shape && var_shape.rank >= 2 && plan.src_rows > 0 && plan.src_j0 >= 0 &&
-                                          fny_global_full == plan.file_ny && fnx_global_full == plan.file_nx &&
-                                          plan.src_j0 + plan.src_rows <= fny_global_full;
-                        if (use_window) {
-                            bbox.rank = var_shape.rank;
-                            for (int d = 0; d < var_shape.rank; ++d) {
-                                bbox.offsets[d] = 0;
-                                bbox.extents[d] = var_shape.extents[d];
-                                bbox.strides[d] = 1;
-                            }
-                            bbox.offsets[var_shape.rank - 2] = plan.src_j0;
-                            bbox.extents[var_shape.rank - 2] = plan.src_rows;
-                        }
+                        bool use_window = have_shape && cece::io::plan_read_window(plan, var_shape, bbox);
                         amio_status_t rc = amio_read(read_dataset, input_var_name.c_str(), t_idx, use_window ? &bbox : nullptr, &slab_view);
                         if (rc != AMIO_OK && use_window) {
                             // A described hyperslab can still be unsupported by
@@ -1808,27 +1806,33 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             return false;
                         }
                         const int fny_view = static_cast<int>(read_shape.extents[read_shape.rank - 2]);
-                        const int fnx = static_cast<int>(read_shape.extents[read_shape.rank - 1]);
+                        const int fnx_view = static_cast<int>(read_shape.extents[read_shape.rank - 1]);
                         size_t total_elements = 1;
                         for (int d = 0; d < read_shape.rank; ++d) {
                             total_elements *= read_shape.extents[d];
                         }
-                        // Global source latitude count: the full grid the
-                        // downstream regrid indexes against. For a windowed read
-                        // this is the describe shape's lat extent; for a full read
-                        // it equals the view's lat extent.
-                        const int fny_global = use_window ? fny_global_full : fny_view;
-                        if (fny_global <= 0 || fnx <= 0) {
+                        // The block of the source grid the view covers, and the
+                        // source grid itself (what the downstream gates compare):
+                        // for a windowed read the grid is the describe shape's,
+                        // for a full read it is the view's.
+                        const int view_j0 = use_window ? static_cast<int>(bbox.offsets[bbox.rank - 2]) : 0;
+                        const int view_i0 = use_window ? static_cast<int>(bbox.offsets[bbox.rank - 1]) : 0;
+                        const int fny_global = use_window ? static_cast<int>(var_shape.extents[var_shape.rank - 2]) : fny_view;
+                        const int fnx_global = use_window ? static_cast<int>(var_shape.extents[var_shape.rank - 1]) : fnx_view;
+                        if (fny_global <= 0 || fnx_global <= 0 || fny_view <= 0 || fnx_view <= 0) {
                             failure_detail = "AMIO view has non-positive source geometry for '" + input_var_name + "'";
                             amio_release_view(slab_view);
                             return false;
                         }
-                        // View record geometry (windowed or full) and global record
-                        // geometry (what `out` is sized to).
-                        const size_t view_spatial = static_cast<size_t>(fny_view) * fnx;
+                        if (use_window && (fny_view != static_cast<int>(bbox.extents[bbox.rank - 2]) ||
+                                           fnx_view != static_cast<int>(bbox.extents[bbox.rank - 1]))) {
+                            failure_detail = "AMIO returned a view of another shape than the source window asked for '" + input_var_name + "'";
+                            amio_release_view(slab_view);
+                            return false;
+                        }
+                        // View record geometry (windowed or full).
+                        const size_t view_spatial = static_cast<size_t>(fny_view) * fnx_view;
                         const size_t view_record_elements = static_cast<size_t>(field_nlev) * view_spatial;
-                        const size_t global_spatial = static_cast<size_t>(fny_global) * fnx;
-                        const size_t global_record_elements = static_cast<size_t>(field_nlev) * global_spatial;
                         if (view_spatial == 0 || view_record_elements == 0 || total_elements % view_record_elements != 0) {
                             failure_detail = "AMIO field shape is incompatible with configured levels=" + std::to_string(field_nlev) + " for '" +
                                              input_var_name + "'";
@@ -1857,12 +1861,12 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             return false;
                         }
 
-                        // Widen the requested record (view-local, packed) once, then
-                        // scatter it into global geometry. Full read: window covers
-                        // every row, so this reduces to a straight widened copy.
-                        // Windowed read: place rows [src_j0, src_j0+src_rows) at
-                        // their global positions; untouched rows stay zero (and are
-                        // provably never referenced by the regrid).
+                        // Widen the requested record (view-local, packed) once; its
+                        // values then become the plan's record. Read with the
+                        // window of a window-relative plan they are that record as
+                        // they stand (moved, no second buffer). Otherwise the part
+                        // the plan uses is copied to its place and the rest of the
+                        // record stays zero.
                         const void* record_start = static_cast<const char*>(view_data) + view_offset * elem_size;
                         std::vector<double> widened_record;
                         if (!widen_amio_elements(record_start, slab_dtype, view_record_elements, var_scale, var_offset, widened_record)) {
@@ -1870,33 +1874,29 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             amio_release_view(slab_view);
                             return false;
                         }
-                        const int win_j0 = use_window ? plan.src_j0 : 0;
-                        const int win_rows = use_window ? plan.src_rows : fny_view;
-                        out.assign(global_record_elements, 0.0);
-                        for (int level = 0; level < field_nlev; ++level) {
-                            const size_t view_level_base = static_cast<size_t>(level) * view_spatial;
-                            const size_t global_level_base = static_cast<size_t>(level) * global_spatial;
-                            for (int wr = 0; wr < win_rows; ++wr) {
-                                const int gr = win_j0 + wr;
-                                if (gr < 0 || gr >= fny_global) {
-                                    continue;
-                                }
-                                const size_t src_row = view_level_base + static_cast<size_t>(wr) * fnx;
-                                const size_t dst_row = global_level_base + static_cast<size_t>(gr) * fnx;
-                                for (int i = 0; i < fnx; ++i) out[dst_row + i] = widened_record[src_row + i];
-                            }
-                        }
-                        slab_nx = fnx;
-                        slab_ny = fny_global;
                         amio_release_view(slab_view);
-                        CECE_LOG_DEBUG("[DRIVER] Read slab t=" + std::to_string(t_idx) + " for '" + input_var_name + "': window rows [" +
-                                       std::to_string(win_j0) + "," + std::to_string(win_j0 + win_rows) + ") of " + std::to_string(fny_global) + "x" +
-                                       std::to_string(fnx) + "x" + std::to_string(field_nlev) + " (global buffer " +
-                                       std::to_string(global_record_elements) + " elements, view " + std::to_string(view_record_elements) +
+                        if (fnx_global != plan.file_nx || fny_global != plan.file_ny) {
+                            // Not the grid the plan was built for (only a full read
+                            // gets here): hand the record on as it is; the regrid's
+                            // collective gate reports the mismatch on every rank.
+                            out = std::move(widened_record);
+                        } else if (!cece::io::fill_plan_record(plan, field_nlev, view_j0, fny_view, view_i0, fnx_view, std::move(widened_record),
+                                                               out)) {
+                            failure_detail = "the values read for '" + input_var_name + "' do not cover the regrid plan's source window";
+                            return false;
+                        }
+                        slab_nx = fnx_global;
+                        slab_ny = fny_global;
+                        CECE_LOG_DEBUG("[DRIVER] Read slab t=" + std::to_string(t_idx) + " for '" + input_var_name + "': rows [" +
+                                       std::to_string(view_j0) + "," + std::to_string(view_j0 + fny_view) + ") x columns [" +
+                                       std::to_string(view_i0) + "," + std::to_string(view_i0 + fnx_view) + ") of " + std::to_string(fny_global) +
+                                       "x" + std::to_string(fnx_global) + "x" + std::to_string(field_nlev) + " (record buffer " +
+                                       std::to_string(out.size()) + " elements, view " + std::to_string(view_record_elements) +
                                        ", records_in_view=" + std::to_string(records_in_view) + ", " + std::to_string(elem_size) + "-byte dtype " +
                                        std::to_string(static_cast<int>(slab_dtype)) + ")");
-                        cece::LogMemory("read end " + mem_label + " record=" + std::to_string(t_idx) + " window_rows=" + std::to_string(win_rows) +
-                                        " of " + std::to_string(fny_global) + " buffer_elements=" + std::to_string(global_record_elements));
+                        cece::LogMemory("read end " + mem_label + " record=" + std::to_string(t_idx) + " window_rows=" + std::to_string(fny_view) +
+                                        " of " + std::to_string(fny_global) + " window_cols=" + std::to_string(fnx_view) + " of " +
+                                        std::to_string(fnx_global) + " buffer_elements=" + std::to_string(out.size()));
                         return true;
                     };
 

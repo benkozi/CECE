@@ -229,6 +229,9 @@ cece_add_gtest(test_netcdf_chunk_cache)
 # What AMIO keeps in memory between a stream's reads (CECE#202): driver.amio_prefetch_depth 0 (no
 # look-ahead) and driver.amio_staging_max_idle_bytes, their parse, the manifest, and a real read.
 cece_add_gtest(test_amio_read_memory_settings MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+# A regrid plan whose weights are relative to the source window they use (CECE#202): the record a
+# plan applies to and its per-source-cell arrays have the window's size, not the source grid's.
+cece_add_gtest(test_window_relative_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
 
 # --- Physics schemes ---------------------------------------------------------
 # FENGSHA Dust Scheme Property Tests

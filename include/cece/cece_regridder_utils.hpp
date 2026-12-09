@@ -8,7 +8,9 @@
 #include <amio/amio.h>
 
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <axis/axis.hpp>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -103,9 +105,43 @@ struct RegridPlan {
     /// build_regrid_plan always sets it for built plans.
     int src_j0 = 0;
     int src_rows = 0;
+    /// Source longitude-column window [src_i0, src_i0 + src_cols) the weights
+    /// reference, as one interval that does not wrap: a block that straddles
+    /// the source grid's seam gets the whole width. src_cols == 0 means "no
+    /// column window" (reads take every column).
+    int src_i0 = 0;
+    int src_cols = 0;
+    /// True when the weights are relative to the window (ufs-community/CECE#202):
+    /// the matrix has src_rows * src_cols source cells, column (j - src_j0) *
+    /// src_cols + (i - src_i0) for source cell (i, j), and the plan applies to
+    /// a record of the window alone. A rank then holds neither a record buffer
+    /// nor per-source-cell arrays of the whole source grid. False for a plan
+    /// whose weights index the whole grid (a second-order conservative plan,
+    /// whose reconstruction reaches source cells outside the window, and any
+    /// plan assembled by hand).
+    bool window_relative = false;
     std::uint64_t source_geometry_revision = 0;  ///< fingerprint of the loaded source snapshot
     bool identity = false;                       ///< copy source cells directly; no AXIS weights are applied
     bool built = false;                          ///< true once weights are generated
+
+    /// Geometry of the record this plan applies to: the window for a
+    /// window-relative plan, the whole source grid otherwise.
+    [[nodiscard]] int record_j0() const noexcept {
+        return window_relative ? src_j0 : 0;
+    }
+    [[nodiscard]] int record_rows() const noexcept {
+        return window_relative ? src_rows : file_ny;
+    }
+    [[nodiscard]] int record_i0() const noexcept {
+        return window_relative ? src_i0 : 0;
+    }
+    [[nodiscard]] int record_cols() const noexcept {
+        return window_relative ? src_cols : file_nx;
+    }
+    /// Cells of one level of that record.
+    [[nodiscard]] std::size_t record_cells() const noexcept {
+        return static_cast<std::size_t>(std::max(record_rows(), 0)) * static_cast<std::size_t>(std::max(record_cols(), 0));
+    }
 };
 
 /// Plans that streams with the same source grid can share (ufs-community/CECE#202).
@@ -186,8 +222,47 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
 /// row-major within the band (matching the global j-major layout).
 ///
 /// @return true on success.
+///
+/// `view_data` is a record of the WHOLE source grid (file_nx * file_ny), for
+/// every plan. For a window-relative plan the window is copied out of it
+/// first; a caller that holds the window alone uses apply_regrid_plan_to_record.
 bool apply_regrid_plan(const RegridPlan& plan, size_t time_offset, bool is_float, const void* view_data, int file_nx, int file_ny, int nx,
                        std::vector<double>& local_dst);
+
+/// Make a built plan's weights relative to the source window they reference
+/// (RegridPlan::window_relative). Sets src_j0/src_rows and src_i0/src_cols
+/// from the columns the weights use and, when that window is smaller than the
+/// source grid, replaces the matrix by one over the window's cells: the same
+/// weights in the same order, columns renumbered, the per-source-cell
+/// fractions and areas cut to the window. An identity plan becomes relative to
+/// its band's rows. Returns true when the plan is window-relative afterwards.
+/// Leaves the plan as it is, and returns false, when it is not built, has no
+/// weights, carries a linear reconstruction, or uses the whole grid.
+bool make_plan_window_relative(RegridPlan& plan);
+
+/// Apply a plan to one level of a record in the plan's own geometry
+/// (plan.record_rows() x plan.record_cols(), row-major), producing the same
+/// `local_dst` as apply_regrid_plan does from the whole grid's record.
+bool apply_regrid_plan_to_record(const RegridPlan& plan, const double* record, std::size_t record_size, int nx, std::vector<double>& local_dst);
+
+/// The part of a variable's per-record shape a plan's reads need: rows
+/// [src_j0, src_j0 + src_rows) and columns [src_i0, src_i0 + src_cols) of the
+/// last two dimensions, every index of the others. Returns false, and leaves
+/// `bbox` alone, when the plan has no window or the shape's last two
+/// dimensions are not the plan's source grid; the caller then reads the whole
+/// record.
+bool plan_read_window(const RegridPlan& plan, const amio_shape_t& record_shape, amio_bbox_t& bbox);
+
+/// Put values read for the block [view_j0, view_j0 + view_rows) x [view_i0,
+/// view_i0 + view_cols) of the source grid (`levels` levels, row-major within
+/// a level) into the record the plan applies to, `levels` times
+/// plan.record_cells(). Values that already have the record's geometry are
+/// moved, not copied. Cells of the record the values do not cover are zero: a
+/// plan never reads them, because its window is what its weights reference.
+/// Returns false when the sizes disagree or the values do not cover the
+/// plan's window.
+bool fill_plan_record(const RegridPlan& plan, int levels, int view_j0, int view_rows, int view_i0, int view_cols, std::vector<double>&& values,
+                      std::vector<double>& record);
 
 }  // namespace cece::io
 

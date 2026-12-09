@@ -697,7 +697,11 @@ TEST_F(RectilinearInventoryFixture, RectilinearInventoryToC96TileIsMassConservat
     ASSERT_TRUE(built) << "mixed rectilinear->cubed-sphere conservative plan was rejected";
     EXPECT_TRUE(plan.built);
     EXPECT_FALSE(plan.identity);
-    EXPECT_EQ(plan.matrix.n_src(), static_cast<std::size_t>(nx) * ny);
+    // One face of the cube uses a part of the inventory: the weights are
+    // numbered over that source window (CECE#202), not over the whole grid.
+    EXPECT_TRUE(plan.window_relative);
+    EXPECT_EQ(plan.matrix.n_src(), plan.record_cells());
+    EXPECT_LT(plan.record_cells(), static_cast<std::size_t>(nx) * ny);
     EXPECT_EQ(plan.matrix.n_dst(), static_cast<std::size_t>(n) * n);
     EXPECT_GT(plan.matrix.nnz(), 0u);
 
