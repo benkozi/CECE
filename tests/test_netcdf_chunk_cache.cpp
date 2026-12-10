@@ -30,7 +30,8 @@ namespace cece {
 // Test-only access to the private YAML -> StreamConfig resolution (the friend
 // the facade declares for tests/test_stream_config_resolution.cpp).
 struct StreamConfigTestAccess {
-    static void Resolve(const std::string& config_file, std::unordered_map<std::string, StreamConfig>& out_configs, std::string& out_gridspec_file) {
+    static void Resolve(const std::filesystem::path& config_file, std::unordered_map<std::string, StreamConfig>& out_configs,
+                        std::filesystem::path& out_gridspec_file) {
         CeceDriverOrchestrator::ResolveStreamConfigsFromFile(config_file, out_configs, out_gridspec_file);
     }
 };
@@ -157,7 +158,7 @@ TEST(NetcdfChunkCacheTest, AFileOpenedInsideTheScopeTakesItsCacheAndALaterFileDo
 TEST(NetcdfChunkCacheTest, TheDriverSettingDefaultsToOneMebibyteOnEveryStreamVariable) {
     const TempYaml fixture(yaml_with_driver("  amio_prefetch_depth: 1\n"));
     std::unordered_map<std::string, cece::StreamConfig> configs;
-    std::string gridspec;
+    std::filesystem::path gridspec;
     cece::StreamConfigTestAccess::Resolve(fixture.path, configs, gridspec);
     ASSERT_EQ(configs.size(), 2U);
     EXPECT_EQ(cece::io::kDefaultNetcdfChunkCacheBytes, 1048576);
@@ -168,14 +169,14 @@ TEST(NetcdfChunkCacheTest, TheDriverSettingIsReadAndValidated) {
     for (const int value : {0, 4096, -1}) {
         const TempYaml fixture(yaml_with_driver("  netcdf_chunk_cache_bytes: " + std::to_string(value) + "\n"));
         std::unordered_map<std::string, cece::StreamConfig> configs;
-        std::string gridspec;
+        std::filesystem::path gridspec;
         cece::StreamConfigTestAccess::Resolve(fixture.path, configs, gridspec);
         ASSERT_EQ(configs.size(), 2U);
         for (const auto& entry : configs) EXPECT_EQ(entry.second.netcdf_chunk_cache_bytes, value) << entry.first;
     }
     const TempYaml invalid(yaml_with_driver("  netcdf_chunk_cache_bytes: -2\n"));
     std::unordered_map<std::string, cece::StreamConfig> configs;
-    std::string gridspec;
+    std::filesystem::path gridspec;
     EXPECT_THROW(cece::StreamConfigTestAccess::Resolve(invalid.path, configs, gridspec), std::invalid_argument);
 }
 

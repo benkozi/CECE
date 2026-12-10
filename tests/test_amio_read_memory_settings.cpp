@@ -41,7 +41,8 @@ namespace cece {
 // manifest builder (the friend the facade declares for
 // tests/test_stream_config_resolution.cpp).
 struct StreamConfigTestAccess {
-    static void Resolve(const std::string& config_file, std::unordered_map<std::string, StreamConfig>& out_configs, std::string& out_gridspec_file) {
+    static void Resolve(const std::filesystem::path& config_file, std::unordered_map<std::string, StreamConfig>& out_configs,
+                        std::filesystem::path& out_gridspec_file) {
         CeceDriverOrchestrator::ResolveStreamConfigsFromFile(config_file, out_configs, out_gridspec_file);
     }
     static std::string Manifest(const StreamConfig& cfg) {
@@ -86,7 +87,7 @@ std::string yaml_with_driver(const std::string& driver_lines) {
 std::unordered_map<std::string, cece::StreamConfig> resolve(const std::string& driver_lines) {
     const TempFile fixture("resolve.yaml", yaml_with_driver(driver_lines));
     std::unordered_map<std::string, cece::StreamConfig> configs;
-    std::string gridspec;
+    std::filesystem::path gridspec;
     cece::StreamConfigTestAccess::Resolve(fixture.path, configs, gridspec);
     return configs;
 }

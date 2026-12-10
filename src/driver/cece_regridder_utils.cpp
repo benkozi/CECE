@@ -23,6 +23,8 @@
 #include "cece/cece_logger.hpp"
 #include "cece/cece_memory_probe.hpp"
 
+namespace fs = std::filesystem;
+
 namespace cece::io {
 
 static std::vector<double> read_coordinate_array(amio_dataset_handle dataset, const std::string& name, bool is_radian, bool wrap_lon,
@@ -280,7 +282,7 @@ static axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_rectilinear_mesh
     return build_rectilinear_strip_mesh(nx, nband, j0, lon_bounds, lat_bounds);
 }
 
-axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, int nband, int j0, const std::string& gridspec_file) {
+axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, int nband, int j0, const fs::path& gridspec_file) {
     // CECE decodes source-specific file layouts through AMIO; AXIS owns mesh
     // construction and validates each resulting node/CSR buffer via
     // make_unstructured. Structured formats with centers and corners can use
@@ -507,7 +509,7 @@ axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, 
             size_t min_required = static_cast<size_t>(j0 + nband + 1) * nx_b;
 
             if (total_lon_pts != total_lat_pts || static_cast<size_t>(total_lon_pts) < min_required) {
-                throw std::runtime_error("FV3 grid_spec dimension mismatch in '" + gridspec_file + "': required at least " +
+                throw std::runtime_error("FV3 grid_spec dimension mismatch in '" + gridspec_file.string() + "': required at least " +
                                          std::to_string(min_required) + " points for nx=" + std::to_string(nx) + ", nband=" + std::to_string(nband) +
                                          ", j0=" + std::to_string(j0) + " but found " + std::to_string(total_lon_pts));
             }
@@ -577,7 +579,7 @@ axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, 
             size_t min_required = static_cast<size_t>(2 * (j0 + nband) + 1) * nx_b;
 
             if (total_x_pts != total_y_pts || static_cast<size_t>(total_x_pts) < min_required) {
-                throw std::runtime_error("FV3 supergrid dimension mismatch in '" + gridspec_file + "': required at least " +
+                throw std::runtime_error("FV3 supergrid dimension mismatch in '" + gridspec_file.string() + "': required at least " +
                                          std::to_string(min_required) + " points for nx=" + std::to_string(nx) + ", nband=" + std::to_string(nband) +
                                          ", j0=" + std::to_string(j0) + " but found " + std::to_string(total_x_pts));
             }
@@ -751,18 +753,18 @@ axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, 
                 const auto lon_pairs = axis_bound_pairs(cf_lon_bnds, lon_bnd_shape, file_nx);
                 const auto lat_pairs = axis_bound_pairs(cf_lat_bnds, lat_bnd_shape, file_ny);
                 if (file_nx != static_cast<size_t>(nx) || static_cast<size_t>(j0) + static_cast<size_t>(nband) > file_ny) {
-                    throw std::runtime_error("CF 1D bounds dimensions do not match requested (nx, j0, nband) slice: " + gridspec_file);
+                    throw std::runtime_error("CF 1D bounds dimensions do not match requested (nx, j0, nband) slice: " + gridspec_file.string());
                 }
                 return build_rectilinear_strip_mesh(nx, nband, j0, lon_pairs, lat_pairs);
             }
             if (total_lon_bnd_pts != total_lat_bnd_pts || total_lon_bnd_pts % 4 != 0) {
-                throw std::runtime_error("Unsupported CF bounds array dimensions in '" + gridspec_file + "'.");
+                throw std::runtime_error("Unsupported CF bounds array dimensions in '" + gridspec_file.string() + "'.");
             }
             const size_t expected_cells = static_cast<size_t>(nx) * static_cast<size_t>(nband);
             const size_t total_cells_in_file = static_cast<size_t>(total_lon_bnd_pts) / 4;
             const size_t cell_offset = static_cast<size_t>(j0) * static_cast<size_t>(nx);
             if (cell_offset + expected_cells > total_cells_in_file) {
-                throw std::runtime_error("CF 2D bounds array is smaller than requested (nx, j0, nband) slice: " + gridspec_file);
+                throw std::runtime_error("CF 2D bounds array is smaller than requested (nx, j0, nband) slice: " + gridspec_file.string());
             }
             Kokkos::View<double**, Kokkos::LayoutLeft, Kokkos::HostSpace> node_coords("node_coords", expected_cells * 4, 2);
             Kokkos::View<axis::index_t*, Kokkos::HostSpace> conn_offsets("conn_offsets", expected_cells + 1);
@@ -788,13 +790,13 @@ axis::topology::UnstructuredMesh<Kokkos::HostSpace> load_mesh_from_file(int nx, 
     }
 
     close_amio();
-    throw std::runtime_error("Unsupported gridspec mesh topology convention in '" + gridspec_file +
+    throw std::runtime_error("Unsupported gridspec mesh topology convention in '" + gridspec_file.string() +
                              "' (expected SCRIP [grid_corner_lon], MPAS [latVertex], UFS/FV3 grid_spec [grid_lon/grid_lat], UFS/FV3 supergrid [x/y], "
                              "CF rectilinear [1-D lon/lat with bounds], or CF curvilinear [explicit corner bounds])");
 }
 
 axis::topology::UnstructuredMesh<Kokkos::HostSpace> build_axis_mesh(int nx, int nband, int j0, const std::vector<double>& lons,
-                                                                    const std::vector<double>& lats, const std::string& gridspec_file) {
+                                                                    const std::vector<double>& lats, const fs::path& gridspec_file) {
     if (!gridspec_file.empty() && gridspec_file != "none" && gridspec_file != "NONE") {
         return load_mesh_from_file(nx, nband, j0, gridspec_file);
     }
@@ -1159,7 +1161,7 @@ namespace {
 /// Every field of the settings, as text, for the keys below.
 std::string geometry_settings_text(const GeometrySettings& settings) {
     std::ostringstream text;
-    text << "gridspec=" << settings.gridspec_file << ";named=" << settings.named_grid << ";lon=" << settings.longitude_variable
+    text << "gridspec=" << settings.gridspec_file.string() << ";named=" << settings.named_grid << ";lon=" << settings.longitude_variable
          << ";lat=" << settings.latitude_variable << ";reconstruction=" << static_cast<int>(settings.reconstruction) << ";periodicity=";
     if (settings.longitude_periodicity) {
         const auto& periodicity = *settings.longitude_periodicity;
@@ -1184,7 +1186,7 @@ std::string shared_regrid_plan_key(const GridGeometry& loaded_source, const Geom
 }
 
 std::string regrid_destination_fingerprint(int nx, int ny, const std::vector<double>& target_lons, const std::vector<double>& target_lats,
-                                           const std::string& dst_gridspec_file, const GeometrySettings& destination_settings,
+                                           const fs::path& dst_gridspec_file, const GeometrySettings& destination_settings,
                                            const std::vector<double>* corner_lon, const std::vector<double>* corner_lat) {
     cece::detail::Fnv1aHasher hasher;
     auto add_values = [&](const std::vector<double>* values) {
@@ -1199,7 +1201,7 @@ std::string regrid_destination_fingerprint(int nx, int ny, const std::vector<dou
     add_values(corner_lon);
     add_values(corner_lat);
     std::ostringstream text;
-    text << hasher.value() << ";gridspec=" << dst_gridspec_file << ';' << geometry_settings_text(destination_settings);
+    text << hasher.value() << ";gridspec=" << dst_gridspec_file.string() << ';' << geometry_settings_text(destination_settings);
     return text.str();
 }
 
@@ -1215,8 +1217,8 @@ bool publish_shared_regrid_plan(SharedRegridPlans& shared, const std::string& ke
 }
 
 bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const std::vector<double>& target_lons,
-                       const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const std::string& src_gridspec_file,
-                       const std::string& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings,
+                       const std::vector<double>& target_lats, const std::string& map_algo, int j0, int j1, const fs::path& src_gridspec_file,
+                       const fs::path& dst_gridspec_file, RegridPlan& plan, const GeometrySettings& source_settings,
                        const GeometrySettings& destination_settings, const std::vector<double>* corner_lon, const std::vector<double>* corner_lat,
                        SharedRegridPlans* shared, const RegridBuildOptions& options) {
     plan = RegridPlan{};
