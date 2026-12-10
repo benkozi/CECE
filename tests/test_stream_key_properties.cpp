@@ -16,7 +16,11 @@
  *   to_string(amio_worker_threads) + "|" +
  *   to_string(amio_staging_buffer_count) + "|" +
  *   to_string(amio_staging_buffer_capacity_bytes) + "|" +
- *   to_string(amio_prefetch_depth) + "|" + mapalgo.
+ *   to_string(amio_prefetch_depth) + "|" +
+ *   to_string(amio_staging_max_idle_bytes) + "|" + mapalgo
+ * (amio_staging_max_idle_bytes joined HandleKey with ufs-community/CECE#202:
+ * it is written to the manifest when >= 0, so it is a key field wherever the
+ * text below lists the tuple).
  * StreamKey remains the Stream_Identity_Key that keys the regrid_plans_ cache;
  * under Amendment 1 amio_handles_ / file_nt_cache_ are keyed by the coarser
  * HandleKey instead. These tests are updated to the extended-key contract.
@@ -76,7 +80,8 @@ struct StreamKeyTestAccess {
 //   input_file_path + "|" + data_model + "|" + kind + "|" + format + "|" + to_string(worker_threads) +
 //   "|" + to_string(staging_buffer_count) + "|"
 //   + to_string(staging_buffer_capacity_bytes) + "|"
-//   + to_string(prefetch_depth) + "|" + mapalgo.
+//   + to_string(prefetch_depth) + "|" + to_string(staging_max_idle_bytes)
+//   + "|" + mapalgo.
 // The full concatenation is inlined here to keep this file self-contained.
 // ============================================================================
 RC_GTEST_PROP(StreamKeyProperty, Property1_Concatenation, ()) {
@@ -84,7 +89,7 @@ RC_GTEST_PROP(StreamKeyProperty, Property1_Concatenation, ()) {
     const std::string expected = cfg.input_file_path.string() + "|" + cfg.data_model + "|" + cfg.kind + "|" + cfg.format + "|" +
                                  std::to_string(cfg.amio_worker_threads) + "|" + std::to_string(cfg.amio_staging_buffer_count) + "|" +
                                  std::to_string(cfg.amio_staging_buffer_capacity_bytes) + "|" + std::to_string(cfg.amio_prefetch_depth) + "|" +
-                                 cfg.mapalgo + "|" + cfg.input_gridspec_file.string();
+                                 std::to_string(cfg.amio_staging_max_idle_bytes) + "|" + cfg.mapalgo + "|" + cfg.input_gridspec_file.string();
     const std::string expected_with_geometry = expected + "|" + cfg.source_geometry.longitude_variable + "|" + cfg.source_geometry.latitude_variable +
                                                "|" + std::to_string(static_cast<int>(cfg.source_geometry.reconstruction));
     RC_ASSERT(StreamKeyTestAccess::Key(cfg) == expected_with_geometry);
@@ -115,6 +120,7 @@ RC_GTEST_PROP(StreamKeyProperty, Property1_EqualWhenPathAndAlgoMatch, ()) {
     b.amio_staging_buffer_count = a.amio_staging_buffer_count;
     b.amio_staging_buffer_capacity_bytes = a.amio_staging_buffer_capacity_bytes;
     b.amio_prefetch_depth = a.amio_prefetch_depth;
+    b.amio_staging_max_idle_bytes = a.amio_staging_max_idle_bytes;
     b.mapalgo = a.mapalgo;
 
     RC_ASSERT(StreamKeyTestAccess::Key(a) == StreamKeyTestAccess::Key(b));
@@ -168,7 +174,7 @@ RC_GTEST_PROP(StreamKeyProperty, Property1_UnequalWhenPathOrAlgoDiffers, ()) {
     RC_PRE(a.input_file_path != b.input_file_path || a.data_model != b.data_model || a.kind != b.kind || a.format != b.format ||
            a.amio_worker_threads != b.amio_worker_threads || a.amio_staging_buffer_count != b.amio_staging_buffer_count ||
            a.amio_staging_buffer_capacity_bytes != b.amio_staging_buffer_capacity_bytes || a.amio_prefetch_depth != b.amio_prefetch_depth ||
-           a.mapalgo != b.mapalgo);
+           a.amio_staging_max_idle_bytes != b.amio_staging_max_idle_bytes || a.mapalgo != b.mapalgo);
 
     RC_ASSERT(StreamKeyTestAccess::Key(a) != StreamKeyTestAccess::Key(b));
 }

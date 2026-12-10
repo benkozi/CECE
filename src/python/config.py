@@ -1108,8 +1108,22 @@ class DriverConfig:
     amio_staging_buffer_count: int = 8
     amio_staging_buffer_capacity_bytes: int = 33554432
     amio_prefetch_depth: int = 2
+    amio_staging_max_idle_bytes: int | None = None
+    netcdf_chunk_cache_bytes: int | None = None
+    num_threads: int | None = None
 
     def validate(self) -> None:
+        self._validate_times()
+        self._validate_grid_source()
+        self.grid.validate()
+        self._validate_stacking_refresh()
+        self._validate_read_settings()
+        if self.num_threads is not None:
+            _validate_integer(self.num_threads, "driver.num_threads")
+            if self.num_threads < 1:
+                raise ValueError("driver.num_threads must be >= 1")
+
+    def _validate_times(self) -> None:
         for key in ("start_time", "end_time"):
             _validate_string(getattr(self, key), f"driver.{key}")
         try:
@@ -1129,6 +1143,8 @@ class DriverConfig:
         _validate_integer(self.timestep_seconds, "driver.timestep_seconds")
         if self.timestep_seconds < 1:
             raise ValueError("driver.timestep_seconds must be >= 1")
+
+    def _validate_grid_source(self) -> None:
         if self.log_file is not None:
             _validate_string(self.log_file, "driver.log_file")
         if self.gridspec_file is not None:
@@ -1142,10 +1158,10 @@ class DriverConfig:
             raise ValueError(
                 f"Invalid driver.geometry_reconstruction: {self.geometry_reconstruction}"
             )
-
         if self.earthaccess_helper is not None:
             _validate_string(self.earthaccess_helper, "driver.earthaccess_helper")
-        self.grid.validate()
+
+    def _validate_stacking_refresh(self) -> None:
         _validate_integer(
             self.stacking_refresh_interval_seconds,
             "driver.stacking_refresh_interval_seconds",
@@ -1162,15 +1178,38 @@ class DriverConfig:
                 "driver.stacking_refresh_interval_seconds must be a multiple "
                 "of timestep_seconds"
             )
+
+    def _validate_read_settings(self) -> None:
         for key in (
             "amio_worker_threads",
             "amio_staging_buffer_count",
             "amio_staging_buffer_capacity_bytes",
-            "amio_prefetch_depth",
         ):
             _validate_integer(getattr(self, key), f"driver.{key}")
             if getattr(self, key) < 1:
                 raise ValueError(f"driver.{key} must be >= 1")
+        # 0 is a depth: AMIO then reads a record when asked and stages nothing ahead.
+        _validate_integer(self.amio_prefetch_depth, "driver.amio_prefetch_depth")
+        if self.amio_prefetch_depth < 0:
+            raise ValueError("driver.amio_prefetch_depth must be >= 0")
+        if self.amio_staging_max_idle_bytes is not None:
+            _validate_integer(
+                self.amio_staging_max_idle_bytes, "driver.amio_staging_max_idle_bytes"
+            )
+            if self.amio_staging_max_idle_bytes < -1:
+                raise ValueError(
+                    "driver.amio_staging_max_idle_bytes must be >= 0, or -1 to "
+                    "keep all idle staging storage"
+                )
+        if self.netcdf_chunk_cache_bytes is not None:
+            _validate_integer(
+                self.netcdf_chunk_cache_bytes, "driver.netcdf_chunk_cache_bytes"
+            )
+            if self.netcdf_chunk_cache_bytes < -1:
+                raise ValueError(
+                    "driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for "
+                    "netCDF's default"
+                )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], where: str = "driver") -> DriverConfig:
@@ -1193,6 +1232,9 @@ class DriverConfig:
                 "amio_staging_buffer_count",
                 "amio_staging_buffer_capacity_bytes",
                 "amio_prefetch_depth",
+                "amio_staging_max_idle_bytes",
+                "netcdf_chunk_cache_bytes",
+                "num_threads",
             },
             where,
         )
@@ -2204,12 +2246,29 @@ class CeceConfig:
             },
             "temporal_cycles": self._temporal_cycles,
         }
+        result.update(self._local_time_section())
+        if self._cece_data.get("debug_level", 0):
+            result["cece_data"]["debug_level"] = self._cece_data["debug_level"]
+        result.update(self._named_mapping_sections())
+        result.update(self._vertical_grid_section())
+        result.update(self._diagnostics_section())
+        result.update(self._output_section())
+        result.update(self._driver_section())
+        result.update(self._nuopc_section())
+        return result
+
+    def _local_time_section(self) -> dict:
+        """Return the ``local_time`` entry for serialization, empty when it is off and names no file."""
+        result: dict[str, Any] = {}
         if self._local_time.enabled or self._local_time.grid_file is not None:
             result["local_time"] = {"enabled": self._local_time.enabled}
             if self._local_time.grid_file is not None:
                 result["local_time"]["grid_file"] = self._local_time.grid_file
-        if self._cece_data.get("debug_level", 0):
-            result["cece_data"]["debug_level"] = self._cece_data["debug_level"]
+        return result
+
+    def _named_mapping_sections(self) -> dict:
+        """Return the optional top-level mappings that are not empty, in their serialization order."""
+        result: dict[str, Any] = {}
         if self._temporal_profiles:
             result["temporal_profiles"] = self._temporal_profiles
         if self._meteorology:
@@ -2220,6 +2279,11 @@ class CeceConfig:
             result["masks"] = self._masks
         if self._met_registry:
             result["met_registry"] = self._met_registry
+        return result
+
+    def _vertical_grid_section(self) -> dict:
+        """Return the ``vertical_grid`` entry for serialization, empty when none was defined."""
+        result: dict[str, Any] = {}
         if self._vertical_grid_defined:
             result["vertical_grid"] = {
                 "type": self._vertical_grid_config.type,
@@ -2229,6 +2293,11 @@ class CeceConfig:
                 "z_field": self._vertical_grid_config.z_field,
                 "pbl_field": self._vertical_grid_config.pbl_field,
             }
+        return result
+
+    def _diagnostics_section(self) -> dict:
+        """Return the ``diagnostics`` entry for serialization, empty when none was configured."""
+        result: dict[str, Any] = {}
         if self._diagnostics_config is not None:
             diagnostics = self._diagnostics_config
             result["diagnostics"] = (
@@ -2248,6 +2317,11 @@ class CeceConfig:
                     "variables": diagnostics.variables,
                 }
             )
+        return result
+
+    def _output_section(self) -> dict:
+        """Return the ``output`` entry for serialization, empty when none was configured."""
+        result: dict[str, Any] = {}
         if self._output_config is not None:
             output = self._output_config
             result["output"] = {
@@ -2272,6 +2346,11 @@ class CeceConfig:
                 output.amio_staging_buffer_capacity_bytes
             )
             result["output"]["amio_staging_timeout_ms"] = output.amio_staging_timeout_ms
+        return result
+
+    def _driver_section(self) -> dict:
+        """Return the ``driver`` entry for serialization, empty when none was configured."""
+        result: dict[str, Any] = {}
         if self._driver_config is not None:
             driver = self._driver_config
             result["driver"] = {
@@ -2300,7 +2379,16 @@ class CeceConfig:
                 "amio_staging_buffer_capacity_bytes": driver.amio_staging_buffer_capacity_bytes,
                 "amio_prefetch_depth": driver.amio_prefetch_depth,
             }
-        result.update(self._nuopc_section())
+            if driver.amio_staging_max_idle_bytes is not None:
+                result["driver"]["amio_staging_max_idle_bytes"] = (
+                    driver.amio_staging_max_idle_bytes
+                )
+            if driver.netcdf_chunk_cache_bytes is not None:
+                result["driver"]["netcdf_chunk_cache_bytes"] = (
+                    driver.netcdf_chunk_cache_bytes
+                )
+            if driver.num_threads is not None:
+                result["driver"]["num_threads"] = driver.num_threads
         return result
 
     def _nuopc_section(self) -> dict:

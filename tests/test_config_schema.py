@@ -147,6 +147,69 @@ def test_runtime_driver_grid_name_and_log_file_round_trip():
     assert config.CeceConfig.from_dict({"driver": dumped}).to_dict()["driver"] == dumped
 
 
+def test_driver_num_threads_round_trip_and_bounds():
+    parsed = config.CeceConfig.from_dict({"driver": {"num_threads": 2}})
+
+    dumped = parsed.to_dict()["driver"]
+    assert dumped["num_threads"] == 2
+    assert config.CeceConfig.from_dict({"driver": dumped}).to_dict()["driver"] == dumped
+    assert config.CeceConfig.from_dict({"driver": {}}).driver.num_threads is None
+    with pytest.raises(ValueError, match=r"driver\.num_threads must be >= 1"):
+        config.CeceConfig.from_dict({"driver": {"num_threads": 0}})
+
+
+def test_driver_netcdf_chunk_cache_bytes_round_trip_and_bounds():
+    parsed = config.CeceConfig.from_dict({"driver": {"netcdf_chunk_cache_bytes": 0}})
+
+    dumped = parsed.to_dict()["driver"]
+    assert dumped["netcdf_chunk_cache_bytes"] == 0
+    assert config.CeceConfig.from_dict({"driver": dumped}).to_dict()["driver"] == dumped
+    unset = config.CeceConfig.from_dict({"driver": {}})
+    assert unset.driver.netcdf_chunk_cache_bytes is None
+    assert "netcdf_chunk_cache_bytes" not in unset.to_dict()["driver"]
+    assert (
+        config.CeceConfig.from_dict({
+            "driver": {"netcdf_chunk_cache_bytes": -1}
+        }).driver.netcdf_chunk_cache_bytes
+        == -1
+    )
+    with pytest.raises(
+        ValueError, match=r"driver\.netcdf_chunk_cache_bytes must be >= 0"
+    ):
+        config.CeceConfig.from_dict({"driver": {"netcdf_chunk_cache_bytes": -2}})
+
+
+def test_driver_amio_read_memory_settings_round_trip_and_bounds():
+    """Look-ahead depth 0 is a value; the idle bound is optional, -1 keeps all."""
+    parsed = config.CeceConfig.from_dict({
+        "driver": {"amio_prefetch_depth": 0, "amio_staging_max_idle_bytes": 0}
+    })
+
+    dumped = parsed.to_dict()["driver"]
+    assert dumped["amio_prefetch_depth"] == 0
+    assert dumped["amio_staging_max_idle_bytes"] == 0
+    assert config.CeceConfig.from_dict({"driver": dumped}).to_dict()["driver"] == dumped
+    unset = config.CeceConfig.from_dict({"driver": {}})
+    assert unset.driver.amio_prefetch_depth == 2
+    assert unset.driver.amio_staging_max_idle_bytes is None
+    assert "amio_staging_max_idle_bytes" not in unset.to_dict()["driver"]
+    assert (
+        config.CeceConfig.from_dict({
+            "driver": {"amio_staging_max_idle_bytes": -1}
+        }).driver.amio_staging_max_idle_bytes
+        == -1
+    )
+    with pytest.raises(ValueError, match=r"driver\.amio_prefetch_depth must be >= 0"):
+        config.CeceConfig.from_dict({"driver": {"amio_prefetch_depth": -1}})
+    with pytest.raises(
+        ValueError, match=r"driver\.amio_staging_max_idle_bytes must be >= 0"
+    ):
+        config.CeceConfig.from_dict({"driver": {"amio_staging_max_idle_bytes": -2}})
+    # The other AMIO sizes still start at 1.
+    with pytest.raises(ValueError, match=r"driver\.amio_worker_threads must be >= 1"):
+        config.CeceConfig.from_dict({"driver": {"amio_worker_threads": 0}})
+
+
 def test_output_global_attributes_round_trip():
     parsed = config.CeceConfig.from_dict({
         "output": {

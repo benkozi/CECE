@@ -29,8 +29,397 @@ module cece_cap_grid_mod
   private
 
   public :: cece_cap_extract_parent_grid
+  public :: cece_cap_extract_local_block
+  public :: cece_cap_count_open_corners
+
+  !> Marker of a corner no DE has supplied: the corner-halo field is filled
+  !> with it before the halo, and the halo leaves an element without a source
+  !> unchanged. No longitude or latitude takes this value.
+  real(ESMF_KIND_R8), parameter :: CORNER_WITHOUT_OWNER = huge(1.0_ESMF_KIND_R8)
 
 contains
+
+  !> @brief Extract this PET's DE block of a multi-tile parent ESMF Grid.
+  !>
+  !> The multi-tile path hands the core no global coordinates at all: each
+  !> PET's single DE (a block of one tile) becomes the core's whole local
+  !> grid, with the block's true cell corners taken from the grid's CORNER
+  !> stagger. Returned arrays are flattened x fastest: centres nx*ny, corners
+  !> (nx+1)*(ny+1). tile is the tile the DE lies on (1-based, ESMF_GridGet
+  !> localDE/tile), i0/j0 the tile-global index of the block's first cell
+  !> (ESMF_DistGridGet minIndexPDe), de the DE's id (0-based).
+  !>
+  !> The corner ring. ESMF pads the CORNER stagger by one element on a tile's
+  !> upper edges only (ESMF_refdoc 32.3.19), so a DE owns the closed
+  !> (nx+1) x (ny+1) ring only when it reaches both upper edges of its tile.
+  !> Any other DE is missing its last corner row, its last corner column or
+  !> both, which are the first row and column of its neighbours. They are
+  !> fetched with one ESMF halo of a CORNER-stagger field that has an upper
+  !> halo width of one (ESMF_FieldCreate totalUWidth, ESMF_FieldHaloStore,
+  !> ESMF_FieldHalo: ESMF_refdoc 27.6.10, 27.6.60, 27.6.58). The parent grid's
+  !> own coordinate arrays cannot be haloed (a Grid's total region is its
+  !> exclusive region), so the corners are copied into the field first. The
+  !> grid must carry the CORNER stagger with ESMF's default padding; any
+  !> regDecompPTile with one DE per PET is supported.
+  !>
+  !> Failures are collective. A check that fails on this PET alone (more or
+  !> fewer than one DE, a grid that is not a 2-D spherical grid with 2-D centre
+  !> coordinates, no CORNER stagger, a corner without an owner after the halo)
+  !> is reduced over the VM before the routine returns, so every PET returns
+  !> the error together and none is left waiting in a later collective call.
+  !> The PETs that failed log their own reason, the others that they stop with
+  !> them. No fallback.
+  subroutine cece_cap_extract_local_block(grid, vm, tile_count, tile, i0, j0, nx, ny, &
+      is_rad, lon, lat, corner_lon, corner_lat, de, rc)
+    type(ESMF_Grid), intent(in)  :: grid
+    type(ESMF_VM),   intent(in)  :: vm
+    integer,         intent(out) :: tile_count
+    integer,         intent(out) :: tile
+    integer,         intent(out) :: i0
+    integer,         intent(out) :: j0
+    integer,         intent(out) :: nx
+    integer,         intent(out) :: ny
+    integer,         intent(out) :: is_rad
+    real(ESMF_KIND_R8), allocatable, intent(out) :: lon(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: lat(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: corner_lon(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: corner_lat(:)
+    integer,         intent(out) :: de
+    integer,         intent(out) :: rc
+
+    integer :: localrc, n_owned, n_open, n_ring
+    type(ESMF_Field) :: field
+    type(ESMF_RouteHandle) :: handle
+    real(ESMF_KIND_R8), pointer :: pklon(:, :), pklat(:, :), pfield(:, :, :)
+    real(ESMF_KIND_R8), allocatable :: ring(:, :, :)
+    integer :: elb(3), tub(3)
+    character(len=700) :: wmsg
+
+    rc = ESMF_SUCCESS
+    allocate(corner_lon(0), corner_lat(0))
+
+    ! This PET's block and its own corners; every check in there is local.
+    call extract_local_block(grid, tile_count, tile, i0, j0, nx, ny, is_rad, lon, lat, &
+      pklon, pklat, de, localrc)
+    call collective_gate(vm, localrc /= ESMF_SUCCESS, 'rejected the parent grid', rc)
+    if (rc /= ESMF_SUCCESS) return
+
+    ! The corner field with room for the neighbours' corners, holding this DE's own.
+    call fill_corner_field(grid, pklon, pklat, field, pfield, elb, tub, localrc)
+    call collective_gate(vm, localrc /= ESMF_SUCCESS, 'could not build the corner-halo field', rc)
+    if (rc /= ESMF_SUCCESS) return
+
+    ! Collective: every PET is here, and fails or succeeds with the others.
+    call ESMF_FieldHaloStore(field, routehandle=handle, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    call ESMF_FieldHalo(field, routehandle=handle, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    call ESMF_FieldHaloRelease(routehandle=handle, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+
+    ! The ring: (nx+1) x (ny+1) from the exclusive lower bound. Whatever the
+    ! halo put beyond it (the extra element of a DE on a tile's upper edge,
+    ! filled from another tile) is not read.
+    allocate(ring(nx + 1, ny + 1, 2))
+    ring = CORNER_WITHOUT_OWNER
+    ring(1:min(nx + 1, tub(1) - elb(1) + 1), 1:min(ny + 1, tub(2) - elb(2) + 1), :) = &
+      pfield(elb(1):min(elb(1) + nx, tub(1)), elb(2):min(elb(2) + ny, tub(2)), :)
+    n_ring = (nx + 1) * (ny + 1)
+    n_open = cece_cap_count_open_corners(ring)
+    n_owned = min(size(pklon, 1), nx + 1) * min(size(pklon, 2), ny + 1)
+    call ESMF_FieldDestroy(field, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    if (n_open > 0) then
+      write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A,I0,A)') '[CapGrid] DE on tile ', tile, &
+        ' owns an open corner ring after the corner halo (', n_open, ' of ', n_ring, &
+        ' corners of its ', nx, 'x', ny, ' cells have no owner): the parent grid must carry'// &
+        ' the CORNER stagger with the default padding (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=localrc)
+    end if
+    call collective_gate(vm, n_open > 0, 'hold an open corner ring', rc)
+    if (rc /= ESMF_SUCCESS) return
+
+    write(wmsg, '(A,I0,A,I0,A)') '[CapGrid] corner ring: ', n_owned, ' corners owned, ', &
+      n_ring - n_owned, ' from neighbouring DEs'
+    call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
+
+    deallocate(corner_lon, corner_lat)
+    allocate(corner_lon(n_ring), corner_lat(n_ring))
+    ! Fortran memory order is x fastest: the flattened layout the core expects.
+    corner_lon = reshape(ring(:, :, 1), [n_ring])
+    corner_lat = reshape(ring(:, :, 2), [n_ring])
+  end subroutine cece_cap_extract_local_block
+
+  !> @brief Number of corners of a ring that no DE supplied.
+  !>
+  !> ring is (nx+1) x (ny+1) x 2 (longitude, latitude). A corner counts as
+  !> open when either coordinate still holds the marker the corner field was
+  !> filled with before the halo: ESMF leaves a halo element without a source
+  !> element unchanged (ESMF_refdoc 27.6.60).
+  pure integer function cece_cap_count_open_corners(ring) result(n_open)
+    real(ESMF_KIND_R8), intent(in) :: ring(:, :, :)
+
+    n_open = count(any(ring == CORNER_WITHOUT_OWNER, dim=3))
+  end function cece_cap_count_open_corners
+
+  !> @brief Turn one PET's failure into every PET's failure.
+  !>
+  !> Collective over vm. When any PET reports local_failed, rc is ESMF_FAILURE
+  !> on all of them; a PET that did not fail itself logs how many did. context
+  !> completes the sentence "<n> PET(s) <context>".
+  subroutine collective_gate(vm, local_failed, context, rc)
+    type(ESMF_VM),    intent(in)  :: vm
+    logical,          intent(in)  :: local_failed
+    character(len=*), intent(in)  :: context
+    integer,          intent(out) :: rc
+
+    integer :: localrc
+    integer(ESMF_KIND_I4) :: flag(1), failed
+    character(len=300) :: wmsg
+
+    rc = ESMF_SUCCESS
+    flag(1) = merge(1, 0, local_failed)
+    call ESMF_VMAllFullReduce(vm, flag, failed, 1, ESMF_REDUCE_SUM, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    if (failed == 0) return
+    if (local_failed) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    write(wmsg, '(A,I0,A)') '[CapGrid] ', failed, ' PET(s) '//context// &
+      '; this PET stops with them (see their logs; no fallback).'
+    call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)
+  end subroutine collective_gate
+
+  !> @brief A CORNER-stagger field holding this DE's own corner coordinates.
+  !>
+  !> The field has two ungridded components (longitude, latitude) and an upper
+  !> halo width of one in both gridded dimensions. Its whole local allocation
+  !> is first set to CORNER_WITHOUT_OWNER, then the DE's exclusive region is
+  !> filled from the grid's corner arrays, matched by offset from each array's
+  !> own lower bound. elb is the exclusive lower bound and tub the total upper
+  !> bound of pfield. Every failure here is local to the PET.
+  subroutine fill_corner_field(grid, pklon, pklat, field, pfield, elb, tub, rc)
+    type(ESMF_Grid),             intent(in)  :: grid
+    real(ESMF_KIND_R8), pointer              :: pklon(:, :), pklat(:, :)
+    type(ESMF_Field),            intent(out) :: field
+    real(ESMF_KIND_R8), pointer              :: pfield(:, :, :)
+    integer,                     intent(out) :: elb(3)
+    integer,                     intent(out) :: tub(3)
+    integer,                     intent(out) :: rc
+
+    integer :: localrc, eub(3), kx, ky
+    character(len=300) :: wmsg
+
+    rc = ESMF_SUCCESS
+    nullify(pfield)
+    elb = 0
+    tub = 0
+    field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
+      staggerloc=ESMF_STAGGERLOC_CORNER, ungriddedLBound=(/1/), ungriddedUBound=(/2/), &
+      totalUWidth=(/1, 1/), name='cece_corner_ring', rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    call ESMF_FieldGet(field, localDe=0, farrayPtr=pfield, exclusiveLBound=elb, &
+      exclusiveUBound=eub, totalUBound=tub, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+    kx = size(pklon, 1)
+    ky = size(pklon, 2)
+    if (eub(1) - elb(1) + 1 /= kx .or. eub(2) - elb(2) + 1 /= ky .or. &
+        size(pklat, 1) /= kx .or. size(pklat, 2) /= ky) then
+      write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A)') '[CapGrid] The corner-halo field owns ', &
+        eub(1) - elb(1) + 1, 'x', eub(2) - elb(2) + 1, ' corners on this DE but the grid ', &
+        kx, 'x', ky, ' (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    pfield = CORNER_WITHOUT_OWNER
+    pfield(elb(1):eub(1), elb(2):eub(2), 1) = pklon
+    pfield(elb(1):eub(1), elb(2):eub(2), 2) = pklat
+  end subroutine fill_corner_field
+
+  !> @brief The local part of cece_cap_extract_local_block: this PET's DE,
+  !> its centre coordinates and pointers to the corners it owns.
+  !>
+  !> Nothing here is collective. pklon/pklat point at the grid's own CORNER
+  !> coordinate arrays of the local DE (nx or nx+1 by ny or ny+1 elements).
+  subroutine extract_local_block(grid, tile_count, tile, i0, j0, nx, ny, is_rad, lon, lat, &
+      pklon, pklat, de, rc)
+    type(ESMF_Grid), intent(in)  :: grid
+    integer,         intent(out) :: tile_count
+    integer,         intent(out) :: tile
+    integer,         intent(out) :: i0
+    integer,         intent(out) :: j0
+    integer,         intent(out) :: nx
+    integer,         intent(out) :: ny
+    integer,         intent(out) :: is_rad
+    real(ESMF_KIND_R8), allocatable, intent(out) :: lon(:)
+    real(ESMF_KIND_R8), allocatable, intent(out) :: lat(:)
+    real(ESMF_KIND_R8), pointer  :: pklon(:, :), pklat(:, :)
+    integer,         intent(out) :: de
+    integer,         intent(out) :: rc
+
+    integer :: localrc, dim_count, local_de_count, de_count
+    type(ESMF_CoordSys_Flag) :: cs
+    type(ESMF_DistGrid) :: distgrid
+    logical :: corners_present
+    integer, allocatable :: min_pde(:, :), local_de_to_de(:)
+    real(ESMF_KIND_R8), pointer :: pclon(:, :), pclat(:, :)
+    character(len=700) :: wmsg
+
+    rc = ESMF_SUCCESS
+    tile_count = 0
+    de = -1
+    tile = 0
+    i0 = 0
+    j0 = 0
+    nx = 0
+    ny = 0
+    is_rad = 0
+    allocate(lon(0), lat(0))
+    nullify(pklon, pklat)
+
+    call ESMF_GridGet(grid, dimCount=dim_count, coordSys=cs, tileCount=tile_count, &
+      localDECount=local_de_count, distgrid=distgrid, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    if (dim_count /= 2) then
+      write(wmsg, '(A,I0,A)') '[CapGrid] Parent ESMF Grid has dimCount=', dim_count, &
+        '; the host-block path supports only 2-D grids (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    if (local_de_count /= 1) then
+      write(wmsg, '(A,I0,A)') '[CapGrid] This PET holds ', local_de_count, &
+        ' DEs of the parent grid; the host-block path needs exactly one DE per PET (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    if (cs == ESMF_COORDSYS_SPH_RAD) then
+      is_rad = 1
+    else if (cs == ESMF_COORDSYS_SPH_DEG) then
+      is_rad = 0
+    else
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
+        msg='[CapGrid] Parent ESMF Grid uses a Cartesian (or unrecognized)'// &
+        ' coordinate system; CECE requires lat/lon on the sphere (no fallback).', &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+
+    ! The DE's tile and its tile-global origin (ESMF_refdoc 32.6.37, 37.6.15).
+    call ESMF_GridGet(grid, localDE=0, tile=tile, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    call ESMF_DistGridGet(distgrid, deCount=de_count, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    allocate(min_pde(dim_count, de_count), local_de_to_de(0:0))
+    call ESMF_DistGridGet(distgrid, minIndexPDe=min_pde, localDeToDeMap=local_de_to_de, &
+      rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    de = local_de_to_de(0)
+    i0 = min_pde(1, de + 1)
+    j0 = min_pde(2, de + 1)
+
+    ! Centres: 2-D coordinate arrays of the local DE (ESMF_refdoc 32.6.41).
+    nullify(pclon, pclat)
+    call ESMF_GridGetCoord(grid, coordDim=1, staggerLoc=ESMF_STAGGERLOC_CENTER, &
+      localDE=0, farrayPtr=pclon, rc=localrc)
+    if (localrc /= ESMF_SUCCESS) then
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
+        msg='[CapGrid] The parent grid has no 2-D centre longitude array on this DE;'// &
+        ' the host-block path supports curvilinear centre coordinates only (no fallback).', &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    call ESMF_GridGetCoord(grid, coordDim=2, staggerLoc=ESMF_STAGGERLOC_CENTER, &
+      localDE=0, farrayPtr=pclat, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    nx = size(pclon, 1)
+    ny = size(pclon, 2)
+    if (nx <= 0 .or. ny <= 0 .or. size(pclat, 1) /= nx .or. size(pclat, 2) /= ny) then
+      write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A)') &
+        '[CapGrid] Centre coordinate blocks disagree on this DE: lon ', nx, 'x', ny, &
+        ', lat ', size(pclat, 1), 'x', size(pclat, 2), ' (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+
+    ! Corners: the CORNER stagger must exist; the ring is closed by the caller.
+    call ESMF_GridGetCoord(grid, staggerloc=ESMF_STAGGERLOC_CORNER, &
+      isPresent=corners_present, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    if (.not. corners_present) then
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
+        msg='[CapGrid] The parent grid carries no CORNER stagger coordinates; the'// &
+        ' host-block path needs the true cell corners (create the grid with'// &
+        ' staggerLocList CENTER and CORNER; no fallback).', &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    call ESMF_GridGetCoord(grid, coordDim=1, staggerLoc=ESMF_STAGGERLOC_CORNER, &
+      localDE=0, farrayPtr=pklon, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    call ESMF_GridGetCoord(grid, coordDim=2, staggerLoc=ESMF_STAGGERLOC_CORNER, &
+      localDE=0, farrayPtr=pklat, rc=localrc)
+    if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) then
+      rc = ESMF_FAILURE
+      return
+    end if
+    if (size(pklat, 1) /= size(pklon, 1) .or. size(pklat, 2) /= size(pklon, 2)) then
+      write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A)') &
+        '[CapGrid] Corner coordinate blocks disagree on this DE: lon ', size(pklon, 1), 'x', &
+        size(pklon, 2), ', lat ', size(pklat, 1), 'x', size(pklat, 2), ' (no fallback).'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+
+    deallocate(lon, lat)
+    allocate(lon(nx*ny), lat(nx*ny))
+    ! Fortran memory order is x fastest: the flattened layout the core expects.
+    lon = reshape(pclon, [nx*ny])
+    lat = reshape(pclat, [nx*ny])
+  end subroutine extract_local_block
 
   !> @brief Extract the GLOBAL coordinate arrays of a parent ESMF Grid or Mesh.
   !>

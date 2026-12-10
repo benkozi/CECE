@@ -29,7 +29,7 @@ module cece_cap_mod
 
   private
 
-  public :: CECE_SetServices, CECE_SetConfigPath, cece_nuopc_export_spec
+  public :: CECE_SetServices, CECE_SetConfigPath, CECE_SetHostGeometry, cece_nuopc_export_spec
   public :: CECE_GetSimPtr, CECE_GetExportState
 
   !> @brief Shared simulation handle (opaque cece::CeceSimulation*).
@@ -37,6 +37,19 @@ module cece_cap_mod
 
   !> @brief Module-level config file path (save ensures persistence across phases).
   character(len=512), save :: g_config_file_path = "cece_control_mock.yaml"
+
+  !> @brief Host-designated geometry source (CECE_SetHostGeometry): a sibling
+  !> component of the same driver and the name of one of its export fields.
+  !> When set, the export grid is the grid of that field, read at the start of
+  !> the provided-realize phase, so CECE and every consumer of the host's field
+  !> run on one ESMF_Grid object. NUOPC's geometry transfer cannot deliver
+  !> this: a "provide" field must be realized before label_RealizeProvided
+  !> returns, and an accepted geometry only arrives in the later accept phases
+  !> (NUOPC reference 2.4.7). The driver runs each initialize phase over its
+  !> children in the order they were added, so the host must precede CECE.
+  logical, save :: g_host_geom_set = .false.
+  type(ESMF_GridComp), save :: g_host_comp
+  character(len=ESMF_MAXSTR), save :: g_host_field_name = ' '
 
   !> @brief Monotonic step counter; the shared writer counts steps 1-based.
   integer, save :: g_step_count = 0
@@ -86,6 +99,12 @@ module cece_cap_mod
       import :: c_char, c_int
       character(kind=c_char), intent(in) :: config_path(*)
       integer(c_int), value :: path_len
+    end subroutine
+
+    subroutine cece_set_host_thread_count(pe_count) &
+                                          bind(C, name="cece_set_host_thread_count")
+      import :: c_int
+      integer(c_int), value :: pe_count
     end subroutine
 
     subroutine cece_run_log_setup(config_path, path_len) &
@@ -176,6 +195,30 @@ module cece_cap_mod
 
     ! Rebinds the core's persistent write-back target for `species` to the
     ! ESMF field's own storage. Pointer-map update only; ESMF owns the memory.
+    subroutine cece_sim_create_from_esmf_block(config_path, path_len, nx, ny, nz, is_rad, &
+                                               lon_coords, lon_len, lat_coords, lat_len, &
+                                               corner_lon_coords, corner_lon_len, &
+                                               corner_lat_coords, corner_lat_len, &
+                                               tile, origin_i, origin_j, mpi_comm_f, out_sim, rc) &
+                                               bind(C, name="cece_sim_create_from_esmf_block")
+      import :: c_char, c_int, c_double, c_ptr
+      character(kind=c_char), dimension(*), intent(in) :: config_path
+      integer(c_int), value :: path_len
+      integer(c_int), value :: nx, ny, nz, is_rad
+      real(c_double), intent(in) :: lon_coords(*)
+      integer(c_int), value :: lon_len
+      real(c_double), intent(in) :: lat_coords(*)
+      integer(c_int), value :: lat_len
+      real(c_double), intent(in) :: corner_lon_coords(*)
+      integer(c_int), value :: corner_lon_len
+      real(c_double), intent(in) :: corner_lat_coords(*)
+      integer(c_int), value :: corner_lat_len
+      integer(c_int), value :: tile, origin_i, origin_j
+      integer(c_int), value :: mpi_comm_f
+      type(c_ptr), intent(out) :: out_sim
+      integer(c_int), intent(out) :: rc
+    end subroutine
+
     subroutine cece_sim_bind_export_field(sim, species, species_len, data_ptr, &
                                           nx, ny_local, nz, rc) &
                                           bind(C, name="cece_sim_bind_export_field")
@@ -341,6 +384,118 @@ contains
     g_config_file_path = config_path
     rc = ESMF_SUCCESS
   end subroutine CECE_SetConfigPath
+
+  !> @brief Name a sibling component's export field as the source of the
+  !> export grid. Call before the driver initializes its children (typically
+  !> right after NUOPC_DriverAddComp). The host must precede CECE in the
+  !> driver's component list so its field is realized first. A second call
+  !> replaces the earlier source. Precedence of the three grid sources: host
+  !> field, then a grid or mesh attached to the component, then the config grid.
+  subroutine CECE_SetHostGeometry(host_comp, field_name, rc)
+    type(ESMF_GridComp), intent(in) :: host_comp
+    character(len=*), intent(in) :: field_name
+    integer, intent(out) :: rc
+
+    rc = ESMF_SUCCESS
+    if (len_trim(field_name) == 0) then
+      call ESMF_LogSetError(rcToCheck=ESMF_RC_ARG_BAD, &
+        msg='[Cap] CECE_SetHostGeometry: the field name is empty', &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    if (len_trim(field_name) > len(g_host_field_name)) then
+      call ESMF_LogSetError(rcToCheck=ESMF_RC_ARG_BAD, &
+        msg='[Cap] CECE_SetHostGeometry: the field name is longer than ESMF_MAXSTR', &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    end if
+    if (g_host_geom_set) then
+      call ESMF_LogWrite('[Cap] host geometry source replaced: '// &
+        trim(g_host_field_name)//' -> '//trim(field_name), ESMF_LOGMSG_INFO)
+    end if
+    g_host_comp = host_comp
+    g_host_field_name = field_name
+    g_host_geom_set = .true.
+  end subroutine CECE_SetHostGeometry
+
+  !> @brief The grid of the host-designated field (see CECE_SetHostGeometry).
+  !>
+  !> Reads the host's export state through its component handle (the state the
+  !> driver passed to the host's last executed phase), the named field, and the
+  !> field's grid. A missing state, a missing item or a field that is not
+  !> completely created all mean the host has not realized it yet, i.e. the
+  !> host does not precede CECE in the driver's component list.
+  subroutine host_field_grid(grid, host_name, rc)
+    type(ESMF_Grid), intent(out) :: grid
+    character(len=*), intent(out) :: host_name
+    integer, intent(out) :: rc
+
+    type(ESMF_State) :: host_export
+    type(ESMF_Field) :: field
+    type(ESMF_StateItem_Flag) :: item_type
+    type(ESMF_FieldStatus_Flag) :: field_status
+    type(ESMF_GeomType_Flag) :: geom_type
+    logical :: state_present, realized
+    character(len=700) :: wmsg
+
+    rc = ESMF_SUCCESS
+    host_name = ' '
+    call ESMF_GridCompGet(g_host_comp, name=host_name, &
+      exportStateIsPresent=state_present, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, &
+      msg='[Cap] the host component given to CECE_SetHostGeometry is not usable', &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+
+    realized = .false.
+    if (state_present) then
+      call NUOPC_ModelGet(g_host_comp, exportState=host_export, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+        line=__LINE__, file=__FILE__)) return  ! bail out
+      call ESMF_StateGet(host_export, itemName=trim(g_host_field_name), &
+        itemType=item_type, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+        line=__LINE__, file=__FILE__)) return  ! bail out
+      if (item_type == ESMF_STATEITEM_FIELD) then
+        call ESMF_StateGet(host_export, itemName=trim(g_host_field_name), &
+          field=field, rc=rc)
+        if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+          line=__LINE__, file=__FILE__)) return  ! bail out
+        call ESMF_FieldGet(field, status=field_status, rc=rc)
+        if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+          line=__LINE__, file=__FILE__)) return  ! bail out
+        realized = (field_status == ESMF_FIELDSTATUS_COMPLETE)
+      else if (.not. (item_type == ESMF_STATEITEM_NOTFOUND)) then
+        write(wmsg, '(A)') '[Cap] host geometry item '//trim(g_host_field_name)// &
+          ' of '//trim(host_name)//' is not a field'
+        call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+          line=__LINE__, file=__FILE__, rcToReturn=rc)
+        return  ! bail out
+      end if
+    end if
+    if (.not. realized) then
+      write(wmsg, '(A)') '[Cap] host geometry field '//trim(g_host_field_name)// &
+        ' of '//trim(host_name)//' is not realized; the host must precede CECE'// &
+        " in the driver's component list"
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return  ! bail out
+    end if
+
+    call ESMF_FieldGet(field, geomtype=geom_type, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+    if (.not. (geom_type == ESMF_GEOMTYPE_GRID)) then
+      write(wmsg, '(A)') '[Cap] host geometry field '//trim(g_host_field_name)// &
+        ' of '//trim(host_name)//' is not built on an ESMF_Grid; emission'// &
+        ' exports are grid fields (no fallback)'
+      call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+        line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return  ! bail out
+    end if
+    call ESMF_FieldGet(field, grid=grid, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+      line=__LINE__, file=__FILE__)) return  ! bail out
+  end subroutine host_field_grid
 
   !> @brief Return the shared simulation handle (opaque cece::CeceSimulation*,
   !> null before InitializeRealize created it). Integration-test accessor.
@@ -772,6 +927,7 @@ contains
     type(ESMF_VM) :: vm
     integer :: mpi_comm_val
     integer :: pet_count
+    integer :: local_pet, pe_count
     integer(c_int) :: c_rc
     integer(c_int) :: nx_c, ny_c, nz_c, topology_c
     real(c_double) :: lon_min, lon_max, lat_min, lat_max
@@ -783,6 +939,12 @@ contains
     type(ESMF_Mesh) :: parent_mesh
     integer :: gx_nx, gx_ny, gx_is_rad, gx_rc
     real(ESMF_KIND_R8), allocatable :: gx_lon(:), gx_lat(:)
+    ! Multi-tile (host-block) parent grid state
+    integer :: gx_tile_count, gx_tile, gx_i0, gx_j0, gx_de
+    ! Host-designated geometry (CECE_SetHostGeometry)
+    logical :: grid_from_host
+    character(len=ESMF_MAXSTR) :: host_name
+    real(ESMF_KIND_R8), allocatable :: gx_corner_lon(:), gx_corner_lat(:)
     integer(c_int) :: nz_cfg
     integer(c_int) :: desc_len
     character(len=512) :: yaml_desc
@@ -817,6 +979,23 @@ contains
       end if
     end if
 
+    ! Kokkos takes its OpenMP thread count from the PEs ESMF gives this PET (1
+    ! for a plain MPI launch, the component's threads under ESMF-managed
+    ! threading), not from OMP_NUM_THREADS or every hardware thread. Without a
+    ! VM the core falls back to OMP_NUM_THREADS.
+    if (vm_ok) then
+      call ESMF_VMGet(vm, localPet=local_pet, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+        line=__LINE__, file=__FILE__)) return  ! bail out
+      call ESMF_VMGet(vm, local_pet, peCount=pe_count, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+        line=__LINE__, file=__FILE__)) return  ! bail out
+      call cece_set_host_thread_count(int(pe_count, c_int))
+      write(wmsg, '(A,I0,A)') '[Cap] Kokkos OpenMP threads from the ESMF VM: ', pe_count, &
+        ' PE(s) on this PET'
+      call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
+    end if
+
     ! Resolve the grid source. A parent grid/mesh already associated with the
     ! component wins over the config-built YAML grid. Query the presence
     ! flags first: retrieving an absent grid or mesh would itself be an
@@ -836,6 +1015,27 @@ contains
       mesh_is_present = .false.
       rc = ESMF_SUCCESS
     end if
+    ! A host-designated field is the first grid source. Its grid stands in for
+    ! the parent grid below, so the single-tile and the host-block paths run
+    ! unchanged; a geometry attached to the component at the same time is a
+    ! configuration error, not a precedence question.
+    grid_from_host = .false.
+    if (g_host_geom_set) then
+      if (grid_is_present .or. mesh_is_present) then
+        call ESMF_GridCompGet(g_host_comp, name=host_name, rc=rc)
+        if (rc /= ESMF_SUCCESS) host_name = '?'
+        write(wmsg, '(A)') '[Cap] both a parent grid on the component and a host'// &
+          ' geometry field '//trim(host_name)//'/'//trim(g_host_field_name)// &
+          ' are set; use one'
+        call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+          line=__LINE__, file=__FILE__, rcToReturn=rc)
+        return  ! bail out
+      end if
+      call host_field_grid(parent_grid, host_name, rc)
+      if (rc /= ESMF_SUCCESS) return  ! bail out
+      grid_from_host = .true.
+      grid_is_present = .true.
+    end if
     if (.not. grid_is_present .and. .not. mesh_is_present) then
       ! No host-supplied geometry: the grid comes from the CECE config. This
       ! is the supported standalone/testing configuration, but a coupled
@@ -844,7 +1044,7 @@ contains
         ' component; resolving the target grid from the CECE config.', &
         ESMF_LOGMSG_WARNING)
     end if
-    if (grid_is_present) then
+    if (grid_is_present .and. .not. grid_from_host) then
       call ESMF_GridCompGet(comp, grid=parent_grid, rc=rc)
       if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
         line=__LINE__, file=__FILE__)) return  ! bail out
@@ -872,7 +1072,7 @@ contains
                                    int(len_trim(g_config_file_path), c_int), &
                                    nz_cfg, c_rc)
       if (c_rc /= 0 .or. nz_cfg <= 0) then
-        write(wmsg, '(A,I0)') '[Cap] Could not resolve vertical layer count', &
+        write(wmsg, '(A,I0)') '[Cap] Could not resolve vertical layer count'// &
           ' from config rc=', int(c_rc)
         call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
           line=__LINE__, file=__FILE__, rcToReturn=rc)
@@ -890,12 +1090,89 @@ contains
                                        desc_len, c_rc)
       if (c_rc == 0 .and. desc_len > 0) then
         if (desc_len <= len(yaml_desc)) then
-          write(wmsg, '(A,A)') '[Cap] Parent ESMF grid takes precedence;', &
+          write(wmsg, '(A,A)') '[Cap] Parent ESMF grid takes precedence;'// &
             ' ignoring the CECE config grid: ', yaml_desc(1:desc_len)
         else
           wmsg = '[Cap] Parent ESMF grid takes precedence; ignoring the CECE config grid.'
         end if
         call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_WARNING)
+      end if
+
+      ! A multi-tile parent grid (a cubed sphere: tileCount > 1) takes the
+      ! host-block path: this PET's single DE, with the grid's true cell
+      ! corners, becomes the core's whole local grid and nothing is gathered
+      ! across PETs. The single-tile paths below are unchanged.
+      gx_tile_count = 1
+      if (grid_is_present) then
+        call ESMF_GridGet(parent_grid, tileCount=gx_tile_count, rc=rc)
+        if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
+          line=__LINE__, file=__FILE__)) return  ! bail out
+      end if
+      if (grid_is_present .and. gx_tile_count > 1) then
+        call cece_cap_extract_local_block(parent_grid, vm, gx_tile_count, gx_tile, gx_i0, gx_j0, &
+          gx_nx, gx_ny, gx_is_rad, gx_lon, gx_lat, gx_corner_lon, gx_corner_lat, gx_de, gx_rc)
+        if (gx_rc /= ESMF_SUCCESS) then
+          call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, &
+            msg='[Cap] Multi-tile parent grid: DE block extraction failed;'// &
+            ' no fallback to a single tile.', &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)
+          return  ! bail out
+        end if
+        if (grid_from_host) then
+          ! Geometry provenance, once per PET.
+          write(wmsg, '(A,I0,A,I0,A,I0,A)') '[Cap] grid source: host field '// &
+            trim(host_name)//'/'//trim(g_host_field_name)//' (tileCount=', gx_tile_count, &
+            ', local DE ', gx_de, ' of tile ', gx_tile, ')'
+          call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
+          write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
+            '[Cap] Host grid block: i=', gx_i0, '..', gx_i0 + gx_nx - 1, &
+            ' j=', gx_j0, '..', gx_j0 + gx_ny - 1, &
+            ' (', gx_nx, 'x', gx_ny, '), corners ', gx_nx + 1, 'x', gx_ny + 1
+        else
+          write(wmsg, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
+            '[Cap] Parent grid: tileCount=', gx_tile_count, ', local DE on tile ', gx_tile, &
+            ', block i=', gx_i0, '..', gx_i0 + gx_nx - 1, ' j=', gx_j0, '..', gx_j0 + gx_ny - 1, &
+            ' (', gx_nx, 'x', gx_ny, '), corners ', gx_nx + 1, 'x', gx_ny + 1
+        end if
+        call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
+        call ESMF_TraceRegionEnter("CECE: create sim")
+        call cece_sim_create_from_esmf_block(trim(g_config_file_path)//c_null_char, &
+          int(len_trim(g_config_file_path), c_int), &
+          int(gx_nx, c_int), int(gx_ny, c_int), nz_cfg, int(gx_is_rad, c_int), &
+          gx_lon, int(size(gx_lon), c_int), gx_lat, int(size(gx_lat), c_int), &
+          gx_corner_lon, int(size(gx_corner_lon), c_int), &
+          gx_corner_lat, int(size(gx_corner_lat), c_int), &
+          int(gx_tile, c_int), int(gx_i0, c_int), int(gx_j0, c_int), &
+          int(mpi_comm_val, c_int), g_sim_ptr, c_rc)
+        call ESMF_TraceRegionExit("CECE: create sim")
+        if (allocated(gx_lon)) deallocate(gx_lon)
+        if (allocated(gx_lat)) deallocate(gx_lat)
+        if (allocated(gx_corner_lon)) deallocate(gx_corner_lon)
+        if (allocated(gx_corner_lat)) deallocate(gx_corner_lat)
+        if (c_rc /= 0 .or. .not. c_associated(g_sim_ptr)) then
+          write(wmsg, '(A,I0)') &
+            '[Cap] Failed to create CECE simulation on the parent-provided DE block rc=', int(c_rc)
+          g_sim_ptr = c_null_ptr
+          call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)
+          return  ! bail out
+        end if
+        write(wmsg, '(A,I0,A,I0,A,I0,A,I0)') '[Cap] Simulation grid from parent ESMF DE block: ', &
+          gx_nx, 'x', gx_ny, 'x', int(nz_cfg), ' on tile ', gx_tile
+        call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
+        call ESMF_TraceRegionEnter("CECE: bind exports")
+        call realize_export_fields(comp, parent_grid, grid_is_present, int(nz_cfg), rc)
+        call ESMF_TraceRegionExit("CECE: bind exports")
+        if (rc /= ESMF_SUCCESS) return  ! bail out
+        call ESMF_LogWrite('[Cap] InitializeRealize completed successfully', &
+          ESMF_LOGMSG_INFO)
+        return
+      end if
+
+      if (grid_from_host) then
+        ! Geometry provenance for a single-tile host grid, once per PET.
+        call ESMF_LogWrite('[Cap] grid source: host field '//trim(host_name)//'/'// &
+          trim(g_host_field_name)//' (tileCount=1)', ESMF_LOGMSG_INFO)
       end if
 
       ! Extract the global coordinate arrays across PETs. ESMF coordinate
@@ -920,6 +1197,7 @@ contains
         return  ! bail out
       end if
 
+      call ESMF_TraceRegionEnter("CECE: create sim")
       call cece_sim_create_from_esmf(trim(g_config_file_path)//c_null_char, &
                                      int(len_trim(g_config_file_path), c_int), &
                                      int(gx_nx, c_int), int(gx_ny, c_int), &
@@ -927,10 +1205,11 @@ contains
                                      gx_lon, int(size(gx_lon), c_int), &
                                      gx_lat, int(size(gx_lat), c_int), &
                                      int(mpi_comm_val, c_int), g_sim_ptr, c_rc)
+      call ESMF_TraceRegionExit("CECE: create sim")
       if (allocated(gx_lon)) deallocate(gx_lon)
       if (allocated(gx_lat)) deallocate(gx_lat)
       if (c_rc /= 0 .or. .not. c_associated(g_sim_ptr)) then
-        write(wmsg, '(A,I0)') '[Cap] Failed to create CECE simulation on the', &
+        write(wmsg, '(A,I0)') '[Cap] Failed to create CECE simulation on the'// &
           ' parent-provided grid rc=', int(c_rc)
         g_sim_ptr = c_null_ptr
         call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
@@ -938,7 +1217,7 @@ contains
         return  ! bail out
       end if
 
-      write(wmsg, '(A,I0,A,I0,A,I0)') '[Cap] Simulation grid from parent ESMF', &
+      write(wmsg, '(A,I0,A,I0,A,I0)') '[Cap] Simulation grid from parent ESMF'// &
         ' object: ', gx_nx, 'x', gx_ny, 'x', int(nz_cfg)
       call ESMF_LogWrite(trim(wmsg), ESMF_LOGMSG_INFO)
       ! The component is already associated with the parent grid/mesh, so no
@@ -946,7 +1225,9 @@ contains
       ! on the parent geometry (a mesh-backed component is left unconnected:
       ! emission fields are grid fields, and offering an unsupported
       ! geometry fails rather than silently mis-coupling).
+      call ESMF_TraceRegionEnter("CECE: bind exports")
       call realize_export_fields(comp, parent_grid, grid_is_present, int(nz_cfg), rc)
+      call ESMF_TraceRegionExit("CECE: bind exports")
       if (rc /= ESMF_SUCCESS) return  ! bail out
       call realize_diagnostic_fields(comp, parent_grid, grid_is_present, int(nz_cfg), rc)
       if (rc /= ESMF_SUCCESS) return  ! bail out
@@ -962,9 +1243,11 @@ contains
     ! export-field registration, the driver orchestrator, and the output
     ! writer. If neither a parent grid nor a derivable YAML grid exists, the
     ! facade call fails loudly below — there is no silent substitution.
+    call ESMF_TraceRegionEnter("CECE: create sim")
     call cece_sim_create_from_yaml(trim(g_config_file_path)//c_null_char, &
                                    int(len_trim(g_config_file_path), c_int), &
                                    int(mpi_comm_val, c_int), g_sim_ptr, c_rc)
+    call ESMF_TraceRegionExit("CECE: create sim")
     if (c_rc /= 0 .or. .not. c_associated(g_sim_ptr)) then
       write(wmsg, '(A,I0)') '[Cap] Failed to create CECE simulation rc=', int(c_rc)
       g_sim_ptr = c_null_ptr
@@ -1025,7 +1308,9 @@ contains
     ! the component keeps using this grid until the framework tears it down.
     ! Consistent with the NUOPC model templates, the grid handle is released
     ! with the component at ESMF_Finalize rather than manually.
+    call ESMF_TraceRegionEnter("CECE: bind exports")
     call realize_export_fields(comp, grid, .true., nz_c, rc)
+    call ESMF_TraceRegionExit("CECE: bind exports")
     if (rc /= ESMF_SUCCESS) return  ! bail out
     call realize_diagnostic_fields(comp, grid, .true., nz_c, rc)
     if (rc /= ESMF_SUCCESS) return  ! bail out
@@ -1563,6 +1848,7 @@ contains
     ! the transferred grid; the cap only hands that borrowed pointer and the
     ! field's per-PET extents to the facade, which resolves the configured
     ! input name to the import-state key and copies it in.
+    call ESMF_TraceRegionEnter("CECE: import copy")
     if (allocated(g_import_names)) then
       if (size(g_import_names) > 0) then
         call NUOPC_ModelGet(comp, importState=importState, rc=rc)
@@ -1615,12 +1901,15 @@ contains
         end do
       end if
     end if
+    call ESMF_TraceRegionExit("CECE: import copy")
 
+    call ESMF_TraceRegionEnter("CECE: cece_sim_step")
     call cece_sim_step(g_sim_ptr, trim(step_start_str)//c_null_char, &
                        int(len_trim(step_start_str), c_int), &
                        trim(step_end_str)//c_null_char, &
                        int(len_trim(step_end_str), c_int), &
                        int(g_step_count, c_int), complete_c, c_rc)
+    call ESMF_TraceRegionExit("CECE: cece_sim_step")
     if (c_rc < 0) then
       write(wmsg, '(A,I0)') '[Cap] cece_sim_step failed rc=', int(c_rc)
       call ESMF_LogSetError(rcToCheck=ESMF_FAILURE, msg=trim(wmsg), &
@@ -1660,7 +1949,9 @@ contains
 
     ! Unconnected fields were pruned from the export state at realization,
     ! so only coupled exports are stamped here.
+    call ESMF_TraceRegionEnter("CECE: timestamp")
     call NUOPC_SetTimestamp(exportState, g_step_start_time, rc=rc)
+    call ESMF_TraceRegionExit("CECE: timestamp")
     if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, &
       line=__LINE__, file=__FILE__)) return  ! bail out
   end subroutine StampExports

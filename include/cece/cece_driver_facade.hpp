@@ -61,7 +61,9 @@ struct StreamConfig {
     int amio_worker_threads = 1;                        ///< driver-level, validated >= 1
     int amio_staging_buffer_count = 8;                  ///< driver-level, validated >= 1
     int amio_staging_buffer_capacity_bytes = 33554432;  ///< driver-level, validated >= 1 (32 MiB)
-    int amio_prefetch_depth = 2;                        ///< driver-level, validated >= 1
+    int amio_prefetch_depth = 2;                        ///< driver-level, validated >= 0; 0 reads on demand, no look-ahead
+    int amio_staging_max_idle_bytes = -1;               ///< driver-level: storage AMIO keeps on released buffers; -1 keeps all
+    int netcdf_chunk_cache_bytes = 1048576;             ///< driver-level: chunk cache the file is opened with; -1 keeps netCDF's default
 };
 
 /**
@@ -142,6 +144,12 @@ class CeceDriverOrchestrator {
    public:
     CeceDriverOrchestrator(const std::filesystem::path& config_file, int nx, int ny, int nz, const double* lon_coords, int lon_len,
                            const double* lat_coords, int lat_len, MPI_Comm comm_c);
+    /// Host-block form: the target grid is one PET's DE block of a parent grid with explicit corners
+    /// ((nx+1)*(ny+1) each, x fastest). The block is the whole local destination (no band split) and the
+    /// communicator is kept only for the collective readiness gates. Empty corner arrays mean "none".
+    CeceDriverOrchestrator(const std::filesystem::path& config_file, int nx, int ny, int nz, const double* lon_coords, int lon_len,
+                           const double* lat_coords, int lat_len, const double* corner_lon_coords, int corner_lon_len,
+                           const double* corner_lat_coords, int corner_lat_len, bool host_block, MPI_Comm comm_c);
     ~CeceDriverOrchestrator();
 
     // Prevent copy/move construction and assignment (Rule of Five)
@@ -281,8 +289,9 @@ class CeceDriverOrchestrator {
     // Build the in-memory AMIO manifest YAML for one stream, byte-for-byte
     // identical to the manifest the legacy inline AdvanceTime code wrote to
     // disk (same keys, same order, same values), just returned as a string
-    // instead of written to a file (Req 2.3, 2.5, 2.6).
-    std::string BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) const;
+    // instead of written to a file (Req 2.3, 2.5, 2.6). Static: it reads only
+    // its arguments, and tests call it through StreamConfigTestAccess.
+    static std::string BuildManifestContent(const StreamConfig& cfg, const std::string& data_model);
 
     // Compute the file/manifest-scoped identity key for a given StreamConfig.
     // The key concatenates exactly the StreamConfig fields that
@@ -410,6 +419,10 @@ class CeceDriverOrchestrator {
     int nx_{0}, ny_{0}, nz_{0};
     std::vector<double> target_lons_;
     std::vector<double> target_lats_;
+    // Explicit destination corners of a host block ((nx_+1)*(ny_+1), x fastest); empty otherwise.
+    std::vector<double> target_corner_lons_;
+    std::vector<double> target_corner_lats_;
+    bool host_block_{false};
     int step_index_{0};
     MPI_Comm comm_c_{MPI_COMM_NULL};
 
@@ -434,6 +447,10 @@ class CeceDriverOrchestrator {
     // The interpolation weights depend only on source grid, target grid, and
     // mapping algorithm — not on the variable name.
     std::unordered_map<std::string, io::RegridPlan> regrid_plans_;
+    /// Plans by what they are computed from, without the file's name: streams whose files carry the same
+    /// source grid share one (io::SharedRegridPlans). Entries are copies of regrid_plans_ entries and
+    /// refer to the same weight arrays.
+    io::SharedRegridPlans shared_regrid_plans_;
     // Loaded geometry fingerprints are paired with the source file signature
     // so the content snapshot is reused while that file revision stays fixed.
     std::unordered_map<std::string, SourceGeometryRevision> source_geometry_revisions_;
@@ -567,6 +584,9 @@ class CeceDriverOrchestrator {
 }  // namespace cece
 
 extern "C" {
+void cece_driver_create_block(const char* yaml_path, int path_len, int nx, int ny, int nz, const double* lon_coords, int lon_len,
+                              const double* lat_coords, int lat_len, const double* corner_lon_coords, int corner_lon_len,
+                              const double* corner_lat_coords, int corner_lat_len, int host_block, int mpi_comm_f, void** driver_ptr_out, int* rc);
 void cece_driver_create(const char* yaml_path, int path_len, int nx, int ny, int nz, const double* lon_coords, int lon_len, const double* lat_coords,
                         int lat_len, int mpi_comm_f, void** driver_ptr_out, int* rc);
 

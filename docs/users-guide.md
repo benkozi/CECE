@@ -61,6 +61,8 @@ For active development, `-DCMAKE_BUILD_TYPE=Debug` disables optimizations so too
 | `Kokkos_ENABLE_OPENMP` | Enable OpenMP multi-core support | `ON` (if OpenMP detected) |
 | `Kokkos_ENABLE_CUDA` | Enable NVIDIA GPU support | `OFF` |
 | `Kokkos_ENABLE_HIP` | Enable AMD GPU support | `OFF` |
+| `CECE_LIBRARY_TYPE` | Kind of `cece_core` and `cece_driver`: `AUTO`, `SHARED` or `STATIC` (see [Building CECE Inside a Host Model](#building-cece-inside-a-host-model)) | `AUTO` |
+| `CECE_YAML_CPP_NAMESPACE` | Namespace of the yaml-cpp CECE builds itself, in place of `YAML`; empty leaves it as `YAML` (see [Building CECE Inside a Host Model](#building-cece-inside-a-host-model)) | `cece_yaml` |
 
 Example for targeting NVIDIA GPUs:
 ```bash
@@ -71,6 +73,51 @@ Example for CPU-only with OpenMP (same as defaults, assuming OpenMP support is d
 ```bash
 cmake .. -DKokkos_ENABLE_SERIAL=ON -DKokkos_ENABLE_OPENMP=ON
 ```
+
+### Building Without a Network (HPC Compute Nodes)
+
+CECE looks for Kokkos, Kokkos Kernels and ArborX with `find_package()` and, when one is missing, downloads it at configure time (`FetchContent`). On a machine whose software stack lacks them and whose builds run where there is no network (a compute node), that download fails. `scripts/fetch_deps.sh` fetches the three as sources beforehand:
+
+```bash
+# On a node with the network (a login node), once per checkout
+git submodule update --init --recursive
+./scripts/fetch_deps.sh
+
+# Anywhere, offline: no extra argument
+cmake -S . -B build -DENABLE_ESMF=ON -DCECE_BUILD_TESTING=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build build -j8
+```
+
+| Source | Ref | Directory |
+| --- | --- | --- |
+| Kokkos | `5.1.1` | `deps/kokkos` |
+| Kokkos Kernels | `5.1.1` | `deps/kokkos-kernels` |
+| ArborX | `v2.1` | `deps/ArborX` |
+
+- The script writes shallow checkouts into `deps/` in the CECE checkout (gitignored), with `deps/manifest.txt` (the commit of each) and `deps/cece-deps.cmake`. That file holds one `FETCHCONTENT_SOURCE_DIR_<NAME>` cache entry per source, so `FetchContent` takes the directory and downloads nothing.
+- CECE's `CMakeLists.txt` reads `deps/cece-deps.cmake` by itself when the file exists, and the configure then prints `CECE dependency fetched sources: <directory>`. This also holds when CECE is a subdirectory of a host model: run the script in the CECE checkout before the host's compile job, and pass nothing.
+- For any other place use `./scripts/fetch_deps.sh --prefix DIR` and configure with `-C DIR/cece-deps.cmake`. An entry given that way, or with `-D`, takes precedence over `deps/`.
+- A package the stack does provide is still preferred: the fetched sources are only what the `FetchContent` fallbacks use. For that reason `CECE_FETCH_DEPS` (on by default) has to stay on; it switches those fallbacks, not this script.
+- `FETCHCONTENT_FULLY_DISCONNECTED=ON` is the caller's to set. It makes a missing source stop the configure at once and keeps CMake from trying the network.
+- The script does not fetch what only the test suite needs (GTest, RapidCheck, the grid files, the Python test environment). A configure with `CECE_BUILD_TESTING=ON` still needs the network: configure with it off where there is none, then configure the same build directory again with `-DCECE_BUILD_TESTING=ON -DFETCHCONTENT_FULLY_DISCONNECTED=OFF` on a node that has it.
+- A second run leaves a directory that is already at its ref alone and needs no network. When a ref in the script's table has moved, the script stops and names the directory: remove it and run again. To stop using fetched sources, delete `deps/`.
+
+### Building CECE Inside a Host Model
+
+A host model that builds its components in one CMake tree adds CECE with `add_subdirectory()`, as the UFS weather model does. CECE then builds what the host builds:
+
+| CECE is | `cece_core`, `cece_driver` | `cece_standalone_driver` |
+| --- | --- | --- |
+| the project being built | shared libraries | built |
+| a component of a host | static libraries, or shared when the host sets `BUILD_SHARED_LIBS=ON` | left out, unless `CECE_BUILD_TESTING=ON` (the tests run it) |
+
+The configure log says which, and why: `CECE libraries: STATIC (a component of <host>, which builds static libraries)`.
+
+- A host that links static components into one executable with its Fortran driver needs the static kind. Such a host usually finds ESMF as a static library with ESMF's own `FindESMF.cmake`, which puts `esmf.mk`'s Fortran link line on the `ESMF::ESMF` target. A shared `cece_core` is linked by the C++ driver, which rejects the Fortran driver's options on that line (with the Intel compilers `icpx: error: unknown argument: '-cxxlib'` and `'-threads'`). A static `cece_core` has no link step: that line is used once, by the host, with the driver it is for.
+- The host sets `ENABLE_ESMF=ON` and `CECE_BUILD_TESTING=OFF` before the `add_subdirectory()` call and links `cece_nuopc_cap`. The test executables are C++ links against the same ESMF target, so a host with a static ESMF and the Intel compilers cannot build them in its tree: run CECE's tests from a build of CECE by itself.
+- `-DCECE_LIBRARY_TYPE=SHARED` or `STATIC` overrides the choice either way, for a host that wants shared CECE libraries beside its own static ones, or for a static build of CECE by itself.
+- The two HELM libraries with a kind of their own, `logs` and `amio_core`, take the kind of `cece_core`: CECE sets HELM's `LOGS_LIBRARY_TYPE` and `AMIO_LIBRARY_TYPE` from it, and the configure log says `CECE HELM libraries (logs, amio): STATIC`. A static host therefore gets an executable that needs no `liblogs.so` or `libamio.so` at run time, which matters where the host copies the executable out of the build tree and removes the tree (the UFS weather model's `tests/compile.sh` does). A value given for either HELM option on the command line is overwritten: choose the kind with `CECE_LIBRARY_TYPE`.
+- The yaml-cpp CECE builds itself (from `extern/yaml-cpp`, when the software stack has none) is compiled into the namespace `cece_yaml`, and the configure log says so: `CECE yaml-cpp namespace: cece_yaml`. ESMF carries a yaml-cpp of its own in the namespace `YAML`, and a static `libesmf.a` holds its objects; without a name of its own, CECE's copy collides with it in the host's executable (`multiple definition of 'YAML::Tag::Tag(YAML::Token const&)'`), or the link passes and a call lands in the wrong copy. The name is a compile definition (`YAML=cece_yaml`) on the `yaml-cpp` target, so it reaches every target that links it: another component of the same tree that links that target gets the same name and needs no change. Sources keep writing `YAML::`. A yaml-cpp installed in the stack is left as it is. `-DCECE_YAML_CPP_NAMESPACE=<name>` picks another name; an empty value leaves `YAML`.
 
 ## YAML Configuration
 

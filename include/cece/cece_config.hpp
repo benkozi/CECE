@@ -465,7 +465,18 @@ struct DriverConfig {
     /// IO memory (the historical 256 MiB default cost 8 x 256 MiB = 2 GiB per
     /// input file per rank on the pre-lazy pool).
     int amio_staging_buffer_capacity_bytes = 33554432;
-    int amio_prefetch_depth = 2;  ///< AMIO read look-ahead depth (default: 2). Lower = fewer in-flight slabs.
+    /// AMIO read look-ahead depth (default: 2): the records AMIO keeps staged ahead of the one being
+    /// read, per stream variable. 0 turns look-ahead off: a record is read when it is needed and
+    /// nothing is held between reads.
+    int amio_prefetch_depth = 2;
+    /// Bytes of storage AMIO keeps on staging buffers nobody holds, per open input file (default: -1,
+    /// keep all, so the next read reuses them). 0 frees a buffer's storage as soon as its read is done.
+    int amio_staging_max_idle_bytes = -1;
+    /// netCDF chunk cache, in bytes, that input files are opened with (default: 1 MiB). netCDF's own
+    /// default (64 MiB in common builds) is per chunked variable and stays resident once filled;
+    /// -1 keeps netCDF's default.
+    int netcdf_chunk_cache_bytes = 1048576;
+    int num_threads = 0;  ///< Kokkos OpenMP threads; 0 = the host's PEs per PET, else OMP_NUM_THREADS.
 };
 
 /**

@@ -475,10 +475,33 @@ CeceConfig ParseConfig(const fs::path& filename) {
         }
         if (driver["amio_prefetch_depth"]) {
             int depth = driver["amio_prefetch_depth"].as_int();
-            if (depth < 1) {
-                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 1; got " + std::to_string(depth) + ".");
+            if (depth < 0) {
+                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 0; got " + std::to_string(depth) + ".");
             }
             config.driver_config.amio_prefetch_depth = depth;
+        }
+        if (driver["amio_staging_max_idle_bytes"]) {
+            int idle_bytes = driver["amio_staging_max_idle_bytes"].as_int();
+            if (idle_bytes < -1) {
+                throw std::invalid_argument("driver.amio_staging_max_idle_bytes must be >= 0, or -1 to keep all idle staging storage; got " +
+                                            std::to_string(idle_bytes) + ".");
+            }
+            config.driver_config.amio_staging_max_idle_bytes = idle_bytes;
+        }
+        if (driver["netcdf_chunk_cache_bytes"]) {
+            int bytes = driver["netcdf_chunk_cache_bytes"].as_int();
+            if (bytes < -1) {
+                throw std::invalid_argument("driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for netCDF's default; got " + std::to_string(bytes) +
+                                            ".");
+            }
+            config.driver_config.netcdf_chunk_cache_bytes = bytes;
+        }
+        if (driver["num_threads"]) {
+            int threads = driver["num_threads"].as_int();
+            if (threads < 1) {
+                throw std::invalid_argument("driver.num_threads must be >= 1; got " + std::to_string(threads) + ".");
+            }
+            config.driver_config.num_threads = threads;
         }
     }
 

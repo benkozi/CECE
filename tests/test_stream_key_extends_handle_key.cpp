@@ -133,7 +133,8 @@ RC_GTEST_PROP(StreamKeyExtends, Property5_ManifestFieldDiffersBothKeysDiffer, ()
     // Only meaningful when the manifest tuple actually differs in some field.
     RC_PRE(a.input_file_path != b.input_file_path || a.data_model != b.data_model || a.kind != b.kind || a.format != b.format ||
            a.amio_worker_threads != b.amio_worker_threads || a.amio_staging_buffer_count != b.amio_staging_buffer_count ||
-           a.amio_staging_buffer_capacity_bytes != b.amio_staging_buffer_capacity_bytes || a.amio_prefetch_depth != b.amio_prefetch_depth);
+           a.amio_staging_buffer_capacity_bytes != b.amio_staging_buffer_capacity_bytes || a.amio_prefetch_depth != b.amio_prefetch_depth ||
+           a.amio_staging_max_idle_bytes != b.amio_staging_max_idle_bytes);
 
     // Manifest tuple differs -> HandleKey differs (separate handle + count).
     RC_ASSERT(StreamKeyExtendsAccess::HKey(a) != StreamKeyExtendsAccess::HKey(b));
