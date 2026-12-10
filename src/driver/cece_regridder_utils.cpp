@@ -1244,6 +1244,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
             canonical_method = resolve_regrid_method(map_algo).canonical_name;
         } catch (const std::exception&) {
             // An unsupported method is reported by the staged resolution below; nothing is shared for it.
+            canonical_method.clear();
         }
         if (!canonical_method.empty()) {
             shared->last_key = shared_regrid_plan_key(
@@ -1491,7 +1492,7 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                     for (std::size_t c = 0; c < box_columns; ++c) {
                         const std::size_t k = static_cast<std::size_t>(r) * box_columns + c;
                         box_samples.positions(k, 0) = src_lons[static_cast<std::size_t>(box.columns[c])];
-                        box_samples.positions(k, 1) = src_lats[static_cast<std::size_t>(box.j0 + r)];
+                        box_samples.positions(k, 1) = src_lats[static_cast<std::size_t>(box.j0) + static_cast<std::size_t>(r)];
                     }
                 }
                 cece::LogMemory("plan stage=source_samples cells=" + std::to_string(box.cells()) + " of " + std::to_string(source_count) +
@@ -1691,10 +1692,13 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
                                        : build_axis_mesh(plan.file_nx, plan.file_ny, 0, src_lons, src_lats, src_gridspec_file);
     };
     const std::size_t whole_source_cells = static_cast<std::size_t>(plan.file_nx) * static_cast<std::size_t>(plan.file_ny);
-    SourceCellBox source_box;
+    // The source to cut, when this plan is one that can be generated from a box.
+    const RectilinearSource* cut_source = nullptr;
     if (rectilinear && rectilinear->has_cells && method_settings.method == RegridMethod::Conservative1 && destination_takes_cells())
-        source_box = source_box_for_cells(*rectilinear, dst_mesh);
-    auto src_mesh = source_box.empty() ? whole_source_mesh() : build_source_box_mesh(*rectilinear, source_box);
+        cut_source = &*rectilinear;
+    SourceCellBox source_box;
+    if (cut_source != nullptr) source_box = source_box_for_cells(*cut_source, dst_mesh);
+    auto src_mesh = (cut_source != nullptr && !source_box.empty()) ? build_source_box_mesh(*cut_source, source_box) : whole_source_mesh();
     cece::LogMemory(
         "plan stage=source_mesh cells=" + std::to_string(src_mesh.n_cells()) + " of " + std::to_string(whole_source_cells) +
         (source_box.empty() ? " cut=0" : " cut=1 rows=" + std::to_string(source_box.rows) + " cols=" + std::to_string(source_box.columns.size())));
@@ -1745,17 +1749,17 @@ bool build_regrid_plan(amio_dataset_handle read_dataset, int nx, int ny, const s
 
     // C. Generate the sparse weight matrix once and convert to CSR for fast apply.
     plan.matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src_mesh, dst_mesh, regrid_cfg);
-    if (!source_box.empty()) {
+    if (cut_source != nullptr && !source_box.empty()) {
         // Weights over the box's cells. They are complete when none of them
         // uses the box's outer ring; they are then renumbered straight to the
         // window they use.
-        if (plan.matrix.nnz() > 0 && source_box_ring_is_unused(*rectilinear, source_box, plan.matrix.factor_col().data_handle(), plan.matrix.nnz())) {
+        if (plan.matrix.nnz() > 0 && source_box_ring_is_unused(*cut_source, source_box, plan.matrix.factor_col().data_handle(), plan.matrix.nnz())) {
             plan.matrix.to_csr();
             cece::LogMemory("plan stage=weights nnz=" + std::to_string(plan.matrix.nnz()) + " dst_cells=" + std::to_string(dst_mesh.n_cells()));
             plan.built = true;
             plan.source_cut = true;
             plan.source_cells_built = source_box.cells();
-            if (!make_plan_window_relative(plan, source_box, *rectilinear))
+            if (!make_plan_window_relative(plan, source_box, *cut_source))
                 throw std::logic_error("build_regrid_plan: the weights are not over the source box they were generated from");
             CECE_LOG_INFO("[DRIVER] band-scoped read window: source rows [" + std::to_string(plan.src_j0) + "," +
                           std::to_string(plan.src_j0 + plan.src_rows) + ") of " + std::to_string(plan.file_ny) + ", columns [" +
