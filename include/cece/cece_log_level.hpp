@@ -14,8 +14,8 @@
  *
  * cece_run_log_setup applies the level, so the standalone driver and the
  * NUOPC cap behave the same. With debug on, records are written on every
- * rank; non-root ranks, whose std::cout is discarded, get a sink on the real
- * stdout.
+ * rank; non-root ranks, whose C++ standard output is discarded, get a sink on
+ * the real stdout.
  */
 
 #ifndef CECE_LOG_LEVEL_HPP
