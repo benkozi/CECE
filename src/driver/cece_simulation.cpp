@@ -21,6 +21,7 @@
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <string>
@@ -31,6 +32,7 @@
 #include "cece/cece_driver_facade.hpp"
 #include "cece/cece_fatal.hpp"
 #include "cece/cece_internal.hpp"
+#include "cece/cece_log_level.hpp"
 #include "cece/cece_logger.hpp"
 
 // CECE Core C-linkage lifecycle functions (framework-free C ABI, declared
@@ -134,6 +136,10 @@ std::unique_ptr<CeceSimulation> CeceSimulation::create_internal(const std::strin
     //    banner/log behavior is identical regardless of launch path).
     cece_set_config_file_path(config_path.c_str(), static_cast<int>(config_path.length()));
     cece_run_log_setup(config_path.c_str(), static_cast<int>(config_path.length()));
+    // cece_run_log_setup applied the log level but cannot report a bad
+    // CECE_LOG_LEVEL; this throws for one, and create() turns the throw into
+    // the failure return on every rank.
+    (void)ResolveLogLevel(std::getenv(kLogLevelEnvVar), 0);
 
     auto sim = std::unique_ptr<CeceSimulation>(new CeceSimulation());
     sim->config_path_ = config_path;

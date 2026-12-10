@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "cece/cece_fatal.hpp"
+#include "cece/cece_memory_probe.hpp"
 #include "cece/cece_simulation.hpp"
 
 namespace {
@@ -186,8 +187,14 @@ void cece_sim_step(CeceSimulation* sim, const char* step_start_iso, int step_sta
     const std::string start = cstr_to_string(step_start_iso, step_start_len);
     const std::string end = cstr_to_string(step_end_iso, step_end_len);
 
+    // Memory of this rank around the step (debug level only; cece_memory_probe.hpp).
+    const std::string step_label = "step=" + std::to_string(step_index) + " start=" + start;
+    cece::LogMemory("step begin " + step_label);
+
     cece::CeceSimulation& cpp_sim = *reinterpret_cast<cece::CeceSimulation*>(sim);
     const cece::StepOutcome result = cpp_sim.step(start, end, step_index);
+
+    cece::LogMemory("step end " + step_label);
 
     if (complete_out != nullptr) {
         *complete_out = result.complete ? 1 : 0;

@@ -545,6 +545,8 @@ set(
   src/core/cece_c_api.cpp
   src/core/cece_config_validator.cpp
   src/core/cece_run_info.cpp
+  src/core/cece_log_level.cpp
+  src/core/cece_memory_probe.cpp
 )
 
 if(CECE_HAS_FORTRAN)
@@ -627,10 +629,12 @@ add_library(
   src/driver/cece_helm_graph.cpp
   src/driver/cece_grid_geometry.cpp
   src/driver/cece_regridder_utils.cpp
+  src/driver/cece_source_window.cpp
   src/driver/cece_standalone_writer.cpp
   src/driver/cece_core_local_time_init.cpp
   src/driver/cece_core_writer_init.cpp
   src/driver/cece_amio_utils.cpp
+  src/driver/cece_netcdf_chunk_cache.cpp
   src/driver/cece_calendar.cpp
   src/driver/cece_time_indexing.cpp
   src/driver/cece_driver_earthaccess.cpp
