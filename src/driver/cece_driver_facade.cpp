@@ -3,6 +3,7 @@
 #include <amio/amio.h>
 
 #include <Kokkos_Core.hpp>
+#include <Kokkos_Profiling_ScopedRegion.hpp>
 #include <algorithm>
 #include <axis/axis.hpp>
 #include <bit>
@@ -25,7 +26,9 @@
 #include "cece/cece_internal.hpp"
 #include "cece/cece_local_time.hpp"
 #include "cece/cece_logger.hpp"
+#include "cece/cece_memory_probe.hpp"
 #include "cece/cece_mpi_env.hpp"
+#include "cece/cece_netcdf_chunk_cache.hpp"
 #include "cece/cece_regridder_utils.hpp"
 #include "cece/cece_standalone_writer.hpp"
 #include "cece/cece_string_utils.hpp"
@@ -55,13 +58,13 @@ std::string coordinate_revision(const std::vector<double>& longitude, const std:
     return std::to_string(hasher.value());
 }
 
-std::string file_revision(const std::string& path) {
+std::string file_revision(const fs::path& path) {
     if (path.empty() || path == "none" || path == "NONE") return "none";
     std::error_code size_error, time_error;
     const auto size = fs::file_size(path, size_error);
     const auto modified = fs::last_write_time(path, time_error);
-    if (size_error || time_error) return path + "|unavailable";
-    return path + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(modified.time_since_epoch().count()));
+    if (size_error || time_error) return path.string() + "|unavailable";
+    return path.string() + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(modified.time_since_epoch().count()));
 }
 
 // Reimplemented on halo::allreduce<int> (Decision C): the size>1 branch reduces
@@ -169,7 +172,7 @@ bool CeceDriverOrchestrator::CallCollectiveIntMatches(MPI_Comm comm, int local_v
     return collective_int_matches(&wrapper, comm, local_value, name, failure_detail);
 }
 
-StreamConfig CeceDriverOrchestrator::BuildStreamConfig(const conf::Value& stream, const std::string& model_name, const std::string& file_name,
+StreamConfig CeceDriverOrchestrator::BuildStreamConfig(const conf::Value& stream, const std::string& model_name, const fs::path& file_name,
                                                        int amio_worker_threads, int amio_staging_buffer_count, int amio_staging_buffer_capacity_bytes,
                                                        int amio_prefetch_depth) {
     // Resolve one stream variable's YAML node into a StreamConfig. Field
@@ -213,8 +216,42 @@ StreamConfig CeceDriverOrchestrator::BuildStreamConfig(const conf::Value& stream
         }
     }
     cfg.input_var_name = file_name;
-    if (stream["mapalgo"]) {
-        cfg.mapalgo = cece::to_lower(stream["mapalgo"].as_string());
+    if (stream["kind"]) {
+        cfg.kind = cece::to_lower(stream["kind"].as_string());
+    } else {
+        cfg.kind = cece::to_lower(cfg.kind);
+    }
+    if (cfg.kind != "grid" && cfg.kind != "point") {
+        throw std::invalid_argument("cece_data stream '" + stream["name"].string_or("") + "': invalid kind '" + cfg.kind +
+                                    "'. Must be 'grid' or 'point'.");
+    }
+
+    if (stream["format"]) {
+        cfg.format = cece::to_lower(stream["format"].as_string());
+    }
+
+    if (cfg.kind == "point") {
+        if (cfg.format != "point_nc" && cfg.format != "volcano_rc") {
+            throw std::invalid_argument("cece_data stream '" + stream["name"].string_or("") +
+                                        "': point stream requires format 'point_nc' or 'volcano_rc'.");
+        }
+        if (stream["mapalgo"] && cece::to_lower(stream["mapalgo"].as_string()) != "passthrough") {
+            throw std::invalid_argument("cece_data.streams: mapalgo must be passthrough on point streams.");
+        }
+        if (stream["meshfile"] && (stream["meshfile"].kind() != conf::Node_Kind::Scalar || !stream["meshfile"].as_string().empty())) {
+            throw std::invalid_argument("cece_data.streams: meshfile must be empty on point streams.");
+        }
+        if (stream["use_local_time"] && stream["use_local_time"].as_bool()) {
+            throw std::invalid_argument("cece_data.streams: use_local_time is not supported on point streams.");
+        }
+        cfg.mapalgo = "passthrough";
+    } else {
+        if (!cfg.format.empty()) {
+            throw std::invalid_argument("cece_data stream '" + stream["name"].string_or("") + "': format is not permitted on grid streams.");
+        }
+        if (stream["mapalgo"]) {
+            cfg.mapalgo = cece::to_lower(stream["mapalgo"].as_string());
+        }
     }
     if (stream["cadence"]) {
         cfg.cadence = stream["cadence"].as_string();
@@ -248,11 +285,11 @@ StreamConfig CeceDriverOrchestrator::BuildStreamConfig(const conf::Value& stream
     }
     // Validate the cadence and warn on knobs that the chosen cadence ignores.
     validate_stream_temporal_config(cfg.cadence, cfg.taxmode, cfg.tintalgo, cfg.yearFirst, cfg.yearLast, cfg.yearAlign,
-                                    " (stream file '" + cfg.input_file_path + "')", cfg.time_label);
+                                    " (stream file '" + cfg.input_file_path.string() + "')", cfg.time_label);
     if (stream["use_local_time"]) {
         cfg.use_local_time = stream["use_local_time"].as_bool();
         if (cfg.use_local_time) {
-            validate_stream_local_time(cfg.cadence, cfg.tintalgo, " (stream file '" + cfg.input_file_path + "')");
+            validate_stream_local_time(cfg.cadence, cfg.tintalgo, " (stream file '" + cfg.input_file_path.string() + "')");
         }
     }
     if (stream["data_model"]) {
@@ -289,8 +326,8 @@ void CeceDriverOrchestrator::ResolveStreamConfigs() {
     ResolveStreamConfigsFromFile(config_file_, stream_configs_, gridspec_file_);
 }
 
-void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& config_file, std::unordered_map<std::string, StreamConfig>& out_configs,
-                                                          std::string& out_gridspec_file) {
+void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const fs::path& config_file, std::unordered_map<std::string, StreamConfig>& out_configs,
+                                                          fs::path& out_gridspec_file) {
     // Parse config_file exactly once. On a YAML error keep the orchestrator
     // robust (out_gridspec_file = "", out_configs left empty) so the existing
     // collective gates in AdvanceTime surface any downstream problem, matching
@@ -311,6 +348,8 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
     int amio_staging_buffer_count = 8;
     int amio_staging_buffer_capacity_bytes = 33554432;  // 32 MiB per buffer
     int amio_prefetch_depth = 2;
+    int amio_staging_max_idle_bytes = -1;  // -1: AMIO keeps every released buffer's storage (its default)
+    int netcdf_chunk_cache_bytes = io::kDefaultNetcdfChunkCacheBytes;
     conf::Value config_driver = config["driver"];
     if (config_driver) {
         if (config_driver["gridspec_file"]) {
@@ -337,8 +376,23 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
         }
         if (config_driver["amio_prefetch_depth"]) {
             amio_prefetch_depth = config_driver["amio_prefetch_depth"].as_int();
-            if (amio_prefetch_depth < 1) {
-                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 1; got " + std::to_string(amio_prefetch_depth) + ".");
+            // 0 is a depth: AMIO then reads a record when it is asked for and stages nothing ahead.
+            if (amio_prefetch_depth < 0) {
+                throw std::invalid_argument("driver.amio_prefetch_depth must be >= 0; got " + std::to_string(amio_prefetch_depth) + ".");
+            }
+        }
+        if (config_driver["amio_staging_max_idle_bytes"]) {
+            amio_staging_max_idle_bytes = config_driver["amio_staging_max_idle_bytes"].as_int();
+            if (amio_staging_max_idle_bytes < -1) {
+                throw std::invalid_argument("driver.amio_staging_max_idle_bytes must be >= 0, or -1 to keep all idle staging storage; got " +
+                                            std::to_string(amio_staging_max_idle_bytes) + ".");
+            }
+        }
+        if (config_driver["netcdf_chunk_cache_bytes"]) {
+            netcdf_chunk_cache_bytes = config_driver["netcdf_chunk_cache_bytes"].as_int();
+            if (netcdf_chunk_cache_bytes < io::kKeepNetcdfChunkCache) {
+                throw std::invalid_argument("driver.netcdf_chunk_cache_bytes must be >= 0, or -1 for netCDF's default; got " +
+                                            std::to_string(netcdf_chunk_cache_bytes) + ".");
             }
         }
     }
@@ -405,9 +459,14 @@ void CeceDriverOrchestrator::ResolveStreamConfigsFromFile(const std::string& con
                                                               amio_staging_buffer_capacity_bytes, amio_prefetch_depth));
         }
     }
+    // Driver-level and not part of the AMIO manifest, so not an argument of BuildStreamConfig.
+    for (auto& entry : out_configs) {
+        entry.second.netcdf_chunk_cache_bytes = netcdf_chunk_cache_bytes;
+        entry.second.amio_staging_max_idle_bytes = amio_staging_max_idle_bytes;
+    }
 }
 
-std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) const {
+std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg, const std::string& data_model) {
     // Mirror the exact keys, order, values, newlines, and indentation the
     // legacy inline AdvanceTime writer produced (the `m_file << "backend: ..."`
     // block), just to a string instead of a file, so the resulting manifest is
@@ -422,16 +481,27 @@ std::string CeceDriverOrchestrator::BuildManifestContent(const StreamConfig& cfg
     // instead of growing without limit.  The ceiling is a pure function of
     // amio_staging_buffer_count (already part of HandleKey), so the
     // key <-> manifest-identity invariant is preserved.
+    //
+    // max_idle_bytes is written only when driver.amio_staging_max_idle_bytes
+    // sets a bound (>= 0): AMIO's default, with the key absent, keeps every
+    // released buffer's storage for the next read. With a bound AMIO frees
+    // released buffers' storage, largest first, down to it; 0 leaves an open
+    // file holding no staging memory between reads.
     const long long ceiling_raw = static_cast<long long>(cfg.amio_staging_buffer_count) * 8;
     const int staging_ceiling = static_cast<int>(std::min<long long>(4096, std::max<long long>(cfg.amio_staging_buffer_count, ceiling_raw)));
     m_content << "backend: netcdf4\n"
               << "path: " << cfg.input_file_path << "\n"
               << "data_model: " << data_model << "\n"
+              << "stream_kind: " << cfg.kind << "\n"
+              << "stream_format: " << cfg.format << "\n"
               << "staging_pool:\n"
               << "  buffer_count: " << cfg.amio_staging_buffer_count << "\n"
               << "  buffer_capacity_bytes: " << cfg.amio_staging_buffer_capacity_bytes << "\n"
-              << "  max_buffer_count: " << staging_ceiling << "\n"
-              << "worker_pool:\n"
+              << "  max_buffer_count: " << staging_ceiling << "\n";
+    if (cfg.amio_staging_max_idle_bytes >= 0) {
+        m_content << "  max_idle_bytes: " << cfg.amio_staging_max_idle_bytes << "\n";
+    }
+    m_content << "worker_pool:\n"
               << "  threads: " << cfg.amio_worker_threads << "\n"
               << "prefetch:\n"
               << "  depth: " << cfg.amio_prefetch_depth << "\n"
@@ -446,7 +516,7 @@ std::string CeceDriverOrchestrator::StreamKey(const StreamConfig& cfg) {
     // but requesting a different mapalgo get distinct StreamKeys
     // and therefore distinct plans, while everything else is shared at
     // the coarser HandleKey level (Req 11.5).
-    return HandleKey(cfg) + "|" + cfg.mapalgo + "|" + cfg.input_gridspec_file + "|" + cfg.source_geometry.longitude_variable + "|" +
+    return HandleKey(cfg) + "|" + cfg.mapalgo + "|" + cfg.input_gridspec_file.string() + "|" + cfg.source_geometry.longitude_variable + "|" +
            cfg.source_geometry.latitude_variable + "|" + std::to_string(static_cast<int>(cfg.source_geometry.reconstruction));
 }
 
@@ -464,8 +534,8 @@ std::string CeceDriverOrchestrator::GeometryPlanKey(const StreamConfig& cfg) con
     }
 
     const std::string source_file_signature = file_revision(cfg.input_file_path);
-    const std::string geometry_cache_key = HandleKey(cfg) + "|" + cfg.input_gridspec_file + "|" + cfg.source_geometry.longitude_variable + "|" +
-                                           cfg.source_geometry.latitude_variable + "|" +
+    const std::string geometry_cache_key = HandleKey(cfg) + "|" + cfg.input_gridspec_file.string() + "|" + cfg.source_geometry.longitude_variable +
+                                           "|" + cfg.source_geometry.latitude_variable + "|" +
                                            std::to_string(static_cast<int>(cfg.source_geometry.reconstruction));
     std::string source_revision = source_file_signature;
     const auto geometry_revision = source_geometry_revisions_.find(geometry_cache_key);
@@ -510,15 +580,15 @@ std::string CeceDriverOrchestrator::HandleKey(const StreamConfig& cfg) {
     // StreamConfig fields that BuildManifestContent consumes
     // (input_file_path, data_model, amio_worker_threads,
     // amio_staging_buffer_count, amio_staging_buffer_capacity_bytes,
-    // amio_prefetch_depth), so two configs share a HandleKey iff they
+    // amio_prefetch_depth, amio_staging_max_idle_bytes), so two configs share a HandleKey iff they
     // would produce a byte-identical AMIO manifest. data_model here is the
     // resolved pre-open value (identical across ranks). The "|" separator
     // cannot appear in NetCDF file paths, so the concatenation is unambiguous
     // (Req 11.1). Variables reading the same file/manifest share one open AMIO
     // handle set and one file record count even when mapalgo differs.
-    return cfg.input_file_path + "|" + cfg.data_model + "|" + std::to_string(cfg.amio_worker_threads) + "|" +
-           std::to_string(cfg.amio_staging_buffer_count) + "|" + std::to_string(cfg.amio_staging_buffer_capacity_bytes) + "|" +
-           std::to_string(cfg.amio_prefetch_depth);
+    return cfg.input_file_path.string() + "|" + cfg.data_model + "|" + cfg.kind + "|" + cfg.format + "|" + std::to_string(cfg.amio_worker_threads) +
+           "|" + std::to_string(cfg.amio_staging_buffer_count) + "|" + std::to_string(cfg.amio_staging_buffer_capacity_bytes) + "|" +
+           std::to_string(cfg.amio_prefetch_depth) + "|" + std::to_string(cfg.amio_staging_max_idle_bytes);
 }
 
 bool CeceDriverOrchestrator::bracket_equal(const RecordBracket& a, const RecordBracket& b) {
@@ -613,6 +683,11 @@ AmioHandleSet* CeceDriverOrchestrator::GetOrOpenHandleSet(const std::string& han
             amio_set_parent_communicator(MPI_Comm_c2f(MPI_COMM_SELF));
         }
 
+        // Open with the configured netCDF chunk cache; netCDF's own default is back in place when
+        // this candidate's attempt ends. netCDF takes the cache of a file's variables from its
+        // process-wide default at open time.
+        const io::NetcdfDefaultChunkCache chunk_cache_for_open(cfg.netcdf_chunk_cache_bytes);
+
         amio_status_t amio_rc = amio_init_from_string(manifest_content.c_str(), "yaml", &read_core);
         if (amio_rc != AMIO_OK) {
             failure_detail = std::string("amio_init_from_string failed for handle '") + handle_key + "': rc=" + std::to_string(amio_rc) + " (" +
@@ -620,7 +695,7 @@ AmioHandleSet* CeceDriverOrchestrator::GetOrOpenHandleSet(const std::string& han
         } else {
             amio_rc = amio_open_dataset_from_string(read_core, manifest_content.c_str(), "yaml", AMIO_MODE_READ, &read_dataset);
             if (amio_rc != AMIO_OK) {
-                failure_detail = std::string("amio_open_dataset_from_string failed for '") + cfg.input_file_path +
+                failure_detail = std::string("amio_open_dataset_from_string failed for '") + cfg.input_file_path.string() +
                                  "': rc=" + std::to_string(amio_rc) + " (" + amio_strerror(amio_rc) + ")";
             }
         }
@@ -635,7 +710,8 @@ AmioHandleSet* CeceDriverOrchestrator::GetOrOpenHandleSet(const std::string& han
             // Emit the same auto-fallback INFO log the legacy code emitted when
             // a non-explicit stream fell back to a non-"enhanced" model.
             if (!cfg.data_model_explicit && candidate_model != "enhanced") {
-                CECE_LOG_INFO("[DRIVER] AMIO read manifest auto-fell back to data_model='" + candidate_model + "' for " + cfg.input_file_path);
+                CECE_LOG_INFO("[DRIVER] AMIO read manifest auto-fell back to data_model='" + candidate_model + "' for " +
+                              cfg.input_file_path.string());
             }
 
             failure_detail.clear();
@@ -664,18 +740,29 @@ AmioHandleSet* CeceDriverOrchestrator::GetOrOpenHandleSet(const std::string& han
     }
 
     // All candidates failed: leave failure_detail set, cache nothing.
-    CECE_LOG_DEBUG("[DRIVER] amio open failed for " + cfg.input_file_path + " after trying all candidate data models");
+    CECE_LOG_DEBUG("[DRIVER] amio open failed for " + cfg.input_file_path.string() + " after trying all candidate data models");
     return nullptr;
 }
 
-CeceDriverOrchestrator::CeceDriverOrchestrator(const std::string& config_file, int nx, int ny, int nz, const double* lon_coords, int lon_len,
+CeceDriverOrchestrator::CeceDriverOrchestrator(const fs::path& config_file, int nx, int ny, int nz, const double* lon_coords, int lon_len,
                                                const double* lat_coords, int lat_len, MPI_Comm comm_c)
+    : CeceDriverOrchestrator(config_file, nx, ny, nz, lon_coords, lon_len, lat_coords, lat_len, nullptr, 0, nullptr, 0, /*host_block=*/false,
+                             comm_c) {}
+
+CeceDriverOrchestrator::CeceDriverOrchestrator(const fs::path& config_file, int nx, int ny, int nz, const double* lon_coords, int lon_len,
+                                               const double* lat_coords, int lat_len, const double* corner_lon_coords, int corner_lon_len,
+                                               const double* corner_lat_coords, int corner_lat_len, bool host_block, MPI_Comm comm_c)
     : config_file_(config_file),
       nx_(nx),
       ny_(ny),
       nz_(nz),
       target_lons_(lon_coords, lon_coords + lon_len),
       target_lats_(lat_coords, lat_coords + lat_len),
+      target_corner_lons_(corner_lon_coords == nullptr ? nullptr : corner_lon_coords,
+                          corner_lon_coords == nullptr ? nullptr : corner_lon_coords + corner_lon_len),
+      target_corner_lats_(corner_lat_coords == nullptr ? nullptr : corner_lat_coords,
+                          corner_lat_coords == nullptr ? nullptr : corner_lat_coords + corner_lat_len),
+      host_block_(host_block),
       comm_c_(comm_c) {
     // Build the long-lived HALO wrapper over comm_c_ now that it is set, so the
     // fused gate and cached gather plans have a valid Communicator to reference
@@ -686,7 +773,14 @@ CeceDriverOrchestrator::CeceDriverOrchestrator(const std::string& config_file, i
     // This is the single source of truth for the band geometry, replacing the
     // inline band_start j0/j1 computations. Recomputed wherever comm_c_ is
     // reassigned (Req 1.1, 1.2, 1.5).
-    band_ = BandDecomposition::compute(ny_, comm_c_);
+    // A host block is one PET's DE of a parent grid: it is the whole local destination, and the band
+    // formula over the communicator size would split it wrongly. The communicator stays in use for
+    // the collective gates, which every rank still enters in lock-step.
+    band_ = host_block_ ? BandDecomposition::whole_grid(ny_) : BandDecomposition::compute(ny_, comm_c_);
+    if (host_block_) {
+        CECE_LOG_INFO("[DRIVER] host-block destination: " + std::to_string(nx_) + "x" + std::to_string(ny_) + " cells with " +
+                      std::to_string(target_corner_lons_.size()) + " explicit corners; band j0=0 j1=" + std::to_string(band_.j1));
+    }
 
     // Parse the YAML once and resolve the StreamConfig for every stream
     // variable, plus driver-level values and gridspec_file_ (Req 1.1). This
@@ -713,6 +807,9 @@ CeceDriverOrchestrator::CeceDriverOrchestrator(const std::string& config_file, i
                                      destination_geometry_settings_.named_grid + ":" + destination_geometry_settings_.longitude_variable + ":" +
                                      destination_geometry_settings_.latitude_variable + ":" +
                                      std::to_string(static_cast<int>(destination_geometry_settings_.reconstruction));
+    // Shared plans belong to one destination: start empty for this one.
+    shared_regrid_plans_.plans.clear();
+    shared_regrid_plans_.destination_tag = destination_geometry_revision_;
 
     has_earthaccess_streams_ = HasEarthAccessStreams(config_file_);
     if (has_earthaccess_streams_) {
@@ -846,6 +943,7 @@ CeceDriverOrchestrator::~CeceDriverOrchestrator() {
 bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, const io::RegridPlan& plan, const std::vector<double>& source_record,
                                                 int file_nx, int file_ny, int field_nlev, std::vector<double>& out_buffer,
                                                 std::string& failure_detail) {
+    Kokkos::Profiling::ScopedRegion regrid_region("CECE::Regrid");
     (void)var_name;
     const std::vector<double>& source = source_record;
     const bool distributed_regrid = comm_is_distributed(comm_c_);
@@ -866,7 +964,11 @@ bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, con
     // conditions the full AssembleBandField applies; those are enforced
     // by the write-back half (WriteBandToImport).
     const bool positive_dimensions = file_nx > 0 && file_ny > 0 && field_nlev > 0 && nx_ > 0 && ny_ > 0;
-    const size_t source_spatial = positive_dimensions ? static_cast<size_t>(file_nx) * file_ny : 0;
+    // One level of the source record: the plan's source window when its
+    // weights are relative to it, the whole source grid otherwise.
+    const size_t source_spatial = !positive_dimensions   ? 0
+                                  : plan.window_relative ? plan.record_cells()
+                                                         : static_cast<size_t>(file_nx) * static_cast<size_t>(file_ny);
     const size_t expected_source_size = positive_dimensions ? static_cast<size_t>(field_nlev) * source_spatial : 0;
     const bool local_source_ready = positive_dimensions && plan.built && plan.file_nx == file_nx && plan.file_ny == file_ny &&
                                     plan.j0 == expected_j0 && plan.j1 == expected_j1 && source.size() == expected_source_size;
@@ -948,7 +1050,9 @@ bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, con
         bool local_regrid_succeeded = false;
         try {
             local_regrid_succeeded =
-                cece::io::apply_regrid_plan(plan, /*time_offset=*/0, /*is_float=*/false, source_layer, file_nx, file_ny, nx_, band_scratch);
+                plan.window_relative
+                    ? cece::io::apply_regrid_plan_to_record(plan, source_layer, source_spatial, nx_, band_scratch)
+                    : cece::io::apply_regrid_plan(plan, /*time_offset=*/0, /*is_float=*/false, source_layer, file_nx, file_ny, nx_, band_scratch);
         } catch (const std::exception& error) {
             failure_detail = "regrid weight application threw an exception: " + std::string(error.what());
         } catch (...) {
@@ -1005,6 +1109,7 @@ bool CeceDriverOrchestrator::RegridToBandBuffer(const std::string& var_name, con
 
 bool CeceDriverOrchestrator::WriteBandToImport(const std::string& var_name, const std::vector<double>& dest_buffer, int field_nlev,
                                                void* cece_core_data_ptr, std::string& failure_detail) {
+    Kokkos::Profiling::ScopedRegion write_region("CECE::WriteBandToImport");
     // Band decomposition rework (Req 2.1, 2.4, 2.5, 3.2, 3.4): the incoming
     // dest_buffer is now the rank-local BAND buffer produced by
     // RegridToBandBuffer, laid out [level][jrel][i] with element (level, jrel, i)
@@ -1219,6 +1324,10 @@ bool CeceDriverOrchestrator::AssembleBandField(const std::string& var_name, cons
 }
 
 bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* cece_core_data_ptr) {
+    // Profiling regions (Kokkos Tools, no cost without a loaded tool): ingest per stream, named by the
+    // stream's file so a variable's time adds to its stream; plan build, record reads, regrid and the
+    // write-back as their own children.
+    Kokkos::Profiling::ScopedRegion advance_region("CECE::AdvanceTime");
     std::string core_readiness_detail;
     if (!collective_all_ready(halo_comm_ ? &*halo_comm_ : nullptr, comm_c_, cece_core_data_ptr != nullptr, "CECE core-data readiness",
                               core_readiness_detail)) {
@@ -1268,10 +1377,21 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         auto cfg_it = stream_configs_.find(var_name);
         const bool has_stream_config = cfg_it != stream_configs_.end();
         const StreamConfig cfg = has_stream_config ? cfg_it->second : StreamConfig{};
+        Kokkos::Profiling::ScopedRegion stream_region("CECE::AdvanceTime::" + std::filesystem::path(cfg.input_file_path).stem().string());
+        // Memory of this rank around this stream variable's whole ingest, its
+        // plan build and each record read (debug level only).
+        const std::string mem_label = "stream=" + var_name + " file=" + std::filesystem::path(cfg.input_file_path).filename().string();
+        cece::LogMemory("ingest begin " + mem_label);
 
-        std::string input_file_path = cfg.input_file_path;
+        // Short-circuit point streams here because they do not use AMIO-described grids
+        if (cfg.kind == "point") {
+            CECE_LOG_ERROR("[DRIVER FATAL] Stream kind 'point' is not implemented yet and is being ignored for variable '" + var_name + "'.");
+            continue;
+        }
+
+        fs::path input_file_path = cfg.input_file_path;
         std::string input_var_name = cfg.input_var_name;
-        const std::string& input_gridspec_file = cfg.input_gridspec_file;
+        const fs::path& input_gridspec_file = cfg.input_gridspec_file;
         const std::string& mapalgo = cfg.mapalgo;
         const std::string& cadence = cfg.cadence;
         const std::string& tintalgo = cfg.tintalgo;
@@ -1314,11 +1434,11 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         std::error_code fs_ec;
         const bool local_file_ready = fs::exists(input_file_path, fs_ec);
         if (!local_file_ready) {
-            CECE_LOG_ERROR("[DRIVER FATAL] File '" + input_file_path +
+            CECE_LOG_ERROR("[DRIVER FATAL] File '" + input_file_path.string() +
                            "' does not exist or is unreadable on this node! (System error: " + fs_ec.message() + ")");
             failure_detail = "input file does not exist or is unreadable: " + fs_ec.message();
         } else {
-            CECE_LOG_DEBUG("[DRIVER] Input file '" + input_file_path + "' successfully verified on local filesystem.");
+            CECE_LOG_DEBUG("[DRIVER] Input file '" + input_file_path.string() + "' successfully verified on local filesystem.");
         }
         if (!collective_all_ready(halo_comm_ ? &*halo_comm_ : nullptr, comm_c_, local_file_ready, "input-file readiness for '" + var_name + "'",
                                   failure_detail))
@@ -1338,7 +1458,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                                                           "AMIO dataset open for '" + var_name + "'", failure_detail);
 
         if (!amio_open_ready) {
-            CECE_LOG_DEBUG("[DRIVER] amio open failed for " + input_file_path + ": " + failure_detail);
+            CECE_LOG_DEBUG("[DRIVER] amio open failed for " + input_file_path.string() + ": " + failure_detail);
         } else {
             failure_detail.clear();
             // Use the retained dataset handle for record discovery, plan
@@ -1395,7 +1515,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     // step instead:
                     // file_nt = 0 makes the collective readiness gate below
                     // report a detailed error for this variable.
-                    CECE_LOG_WARNING("[DRIVER] amio_describe failed for '" + input_var_name + "' in '" + cfg.input_file_path +
+                    CECE_LOG_WARNING("[DRIVER] amio_describe failed for '" + input_var_name + "' in '" + cfg.input_file_path.string() +
                                      "' (rc=" + std::to_string(static_cast<int>(desc_rc)) + "); no record-count fallback is attempted.");
                     file_nt = 0;
                 }
@@ -1412,18 +1532,33 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
             //    reused for every timestep.
             auto plan_it = regrid_plans_.find(stream_key);
             std::optional<cece::io::RegridPlan> candidate_plan;
+            // Key under which this step's build may be shared with later streams on the same source grid.
+            std::string shared_plan_key;
+            bool shared_plan_reused = false;
             if (file_records_ready && (plan_it == regrid_plans_.end() || !plan_it->second.built)) {
                 cece::io::RegridPlan plan;
                 bool local_plan_built = false;
+                shared_regrid_plans_.last_key.clear();
+                shared_regrid_plans_.last_reused = false;
+                Kokkos::Profiling::ScopedRegion plan_region("CECE::RegridPlan");
+                cece::LogMemory("plan begin " + mem_label);
                 try {
-                    local_plan_built =
-                        cece::io::build_regrid_plan(read_dataset, nx_, ny_, target_lons_, target_lats_, mapalgo, j0, j1, input_gridspec_file,
-                                                    gridspec_file_, plan, cfg.source_geometry, destination_geometry_settings_);
+                    // A host block passes the parent grid's true corners as the destination cell boundaries.
+                    local_plan_built = cece::io::build_regrid_plan(
+                        read_dataset, nx_, ny_, target_lons_, target_lats_, mapalgo, j0, j1, input_gridspec_file, gridspec_file_, plan,
+                        cfg.source_geometry, destination_geometry_settings_, target_corner_lons_.empty() ? nullptr : &target_corner_lons_,
+                        target_corner_lats_.empty() ? nullptr : &target_corner_lats_, &shared_regrid_plans_);
                 } catch (const std::exception& error) {
                     failure_detail = "regrid plan construction threw an exception: " + std::string(error.what());
                 } catch (...) {
                     failure_detail = "regrid plan construction threw an unknown exception";
                 }
+                cece::LogMemory("plan end " + mem_label + " src=" + std::to_string(plan.file_nx) + "x" + std::to_string(plan.file_ny) +
+                                " src_cells=" + std::to_string(static_cast<long long>(plan.file_nx) * plan.file_ny) +
+                                " window_rows=" + std::to_string(plan.src_rows) + " built=" + (local_plan_built ? "1" : "0") +
+                                " shared=" + (shared_regrid_plans_.last_reused ? "1" : "0"));
+                shared_plan_key = shared_regrid_plans_.last_key;
+                shared_plan_reused = shared_regrid_plans_.last_reused;
                 if (!local_plan_built) {
                     CECE_LOG_DEBUG("[DRIVER] build_regrid_plan failed for '" + var_name + "'");
                     if (failure_detail.empty()) failure_detail = "regrid plan construction failed (could not read source grid coordinates)";
@@ -1437,12 +1572,15 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                                                               "regrid-plan readiness for '" + var_name + "'", failure_detail);
             if (all_plans_ready && candidate_plan.has_value()) {
                 const std::string source_file_signature = file_revision(cfg.input_file_path);
-                const std::string geometry_cache_key = handle_key + "|" + cfg.input_gridspec_file + "|" + cfg.source_geometry.longitude_variable +
-                                                       "|" + cfg.source_geometry.latitude_variable + "|" +
+                const std::string geometry_cache_key = handle_key + "|" + cfg.input_gridspec_file.string() + "|" +
+                                                       cfg.source_geometry.longitude_variable + "|" + cfg.source_geometry.latitude_variable + "|" +
                                                        std::to_string(static_cast<int>(cfg.source_geometry.reconstruction));
                 source_geometry_revisions_.insert_or_assign(geometry_cache_key,
                                                             SourceGeometryRevision{source_file_signature, candidate_plan->source_geometry_revision});
                 stream_key = GeometryPlanKey(cfg);
+                // Every rank accepted its plan: offer a newly built one to later streams whose files
+                // carry the same source grid (before the candidate is moved into the per-stream cache).
+                if (!shared_plan_reused) (void)cece::io::publish_shared_regrid_plan(shared_regrid_plans_, shared_plan_key, *candidate_plan);
                 if (cece::io::publish_regrid_plan_if_ready(all_plans_ready, stream_key, candidate_plan, regrid_plans_)) {
                     plan_it = regrid_plans_.find(stream_key);
                     // A published replacement invalidates endpoint data bound to
@@ -1487,7 +1625,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                 } else {  // Series
                     if (file_nt > 1) {
                         bracket = bracket_from_dataset(read_dataset, time_var, sim_dt, file_nt, tintalgo, yearAlign, taxmode, time_units, calendar,
-                                                       cfg.time_label, "field '" + var_name + "' (file '" + input_file_path + "')");
+                                                       cfg.time_label, "field '" + var_name + "' (file '" + input_file_path.string() + "')");
                     }
                     if (bracket.valid) {
                         bracket_note = "decoded axis";
@@ -1522,14 +1660,14 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     if (!sim_dt.valid) {
                         // The simulation-time input is malformed, so the data axis cannot fix it.
                         LogFatal("[DRIVER FATAL] Unparseable simulation time '" + time_iso8601 + "' for field '" + var_name +
-                                 "'; the simulation-time input, not the time axis of '" + input_file_path + "', is invalid.");
+                                 "'; the simulation-time input, not the time axis of '" + input_file_path.string() + "', is invalid.");
                     } else if (bracket.out_of_range) {
-                        LogFatal("[DRIVER FATAL] Simulation time " + time_iso8601 + " is outside the coverage of '" + input_file_path +
+                        LogFatal("[DRIVER FATAL] Simulation time " + time_iso8601 + " is outside the coverage of '" + input_file_path.string() +
                                  "' for field '" + var_name + "' (cadence='" + cadence_note +
                                  "', taxmode='limit'). Use taxmode 'extend' to hold the nearest end or 'cycle' to clamp to the closest "
                                  "available year.");
                     } else {
-                        LogFatal("[DRIVER FATAL] Could not resolve a time record for field '" + var_name + "' in '" + input_file_path +
+                        LogFatal("[DRIVER FATAL] Could not resolve a time record for field '" + var_name + "' in '" + input_file_path.string() +
                                  "' (cadence='" + cadence_note +
                                  "'): the time axis is not usable (missing/non-fixed units, records out of ascending order, or a degenerate span) "
                                  "and there is no cadence granularity to fall back on. "
@@ -1624,16 +1762,16 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     // Diagnostic: report which time slice(s) are being read and via which path.
                     if (local_weekly) {
                         CECE_LOG_INFO("[DRIVER] Composing local-weekday weekly records around UTC record " + std::to_string(bracket.i0 + 1) + "/" +
-                                      std::to_string(file_nt) + " from '" + input_file_path + "' for field '" + var_name + "' (time=" + time_iso8601 +
-                                      ")");
+                                      std::to_string(file_nt) + " from '" + input_file_path.string() + "' for field '" + var_name +
+                                      "' (time=" + time_iso8601 + ")");
                     } else if (bracket.i0 == bracket.i1 || bracket.weight == 0.0) {
                         CECE_LOG_INFO("[DRIVER] Reading time slice " + std::to_string(bracket.i0 + 1) + "/" + std::to_string(file_nt) + " from '" +
-                                      input_file_path + "' for field '" + var_name + "' (" + bracket_note + ", time=" + time_iso8601 + ")");
+                                      input_file_path.string() + "' for field '" + var_name + "' (" + bracket_note + ", time=" + time_iso8601 + ")");
                     } else {
                         CECE_LOG_INFO("[DRIVER] Interpolating time slices " + std::to_string(bracket.i0 + 1) + " & " +
                                       std::to_string(bracket.i1 + 1) + "/" + std::to_string(file_nt) + " (w=" + std::to_string(bracket.weight) +
-                                      ") from '" + input_file_path + "' for field '" + var_name + "' (" + bracket_note + ", tintalgo=" + tintalgo +
-                                      ", time=" + time_iso8601 + ")");
+                                      ") from '" + input_file_path.string() + "' for field '" + var_name + "' (" + bracket_note +
+                                      ", tintalgo=" + tintalgo + ", time=" + time_iso8601 + ")");
                     }
 
                     // CF packing for this variable, read once per step.
@@ -1645,41 +1783,35 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                     // AMIO removes the CF time dimension, but any remaining dimensions
                     // before [lat, lon] are preserved as per-variable levels.
                     //
-                    // Band-scoped read: when the plan carries an exact source-row
-                    // window (build_regrid_plan derives it from the weight matrix's
-                    // column range) and the variable's per-timestep shape is known
-                    // (amio_describe), the on-disk fetch is restricted to rows
-                    // [src_j0, src_j0 + src_rows). Without this every rank pulls the
-                    // WHOLE global record from shared storage and discards all but
-                    // its band's footprint -- nranks-fold replicated IO that made
-                    // the 16-rank run slower than serial. The windowed payload is
-                    // scattered into a GLOBAL-geometry buffer below, so
-                    // RegridToBandBuffer / apply_regrid_plan (which index the source
-                    // globally) and their size gates are unchanged; rows outside the
-                    // window are provably never referenced (the window spans
-                    // min..max matrix column) and stay zero-filled.
+                    // Band-scoped read: when the plan carries an exact source
+                    // window (build_regrid_plan derives it from the weight
+                    // matrix's columns) and the variable's per-timestep shape is
+                    // known (amio_describe), the on-disk fetch is restricted to
+                    // that window. Without this every rank pulls the WHOLE
+                    // global record from shared storage and discards all but its
+                    // band's footprint -- nranks-fold replicated IO that made
+                    // the 16-rank run slower than serial.
+                    //
+                    // The values land in the record the plan applies to
+                    // (fill_plan_record). For a plan whose weights are relative
+                    // to the window that record IS the window (CECE#202): no
+                    // buffer of the whole source grid is allocated for a read.
+                    // For a plan numbered over the whole grid (a second-order
+                    // conservative plan) the rows read are placed in a record of
+                    // the whole grid, whose other rows are provably never
+                    // referenced and stay zero. slab_nx / slab_ny are the
+                    // dimensions of the source GRID either way: the regrid's
+                    // gates compare them across ranks.
                     auto read_slab = [&](int t_idx, std::vector<double>& out, int& slab_nx, int& slab_ny) -> bool {
+                        Kokkos::Profiling::ScopedRegion read_region("CECE::Read");
+                        cece::LogMemory("read begin " + mem_label + " record=" + std::to_string(t_idx));
                         amio_view_handle slab_view = nullptr;
                         amio_bbox_t bbox{};
-                        const int fny_global_full = have_shape && var_shape.rank >= 2 ? static_cast<int>(var_shape.extents[var_shape.rank - 2]) : 0;
-                        const int fnx_global_full = have_shape && var_shape.rank >= 2 ? static_cast<int>(var_shape.extents[var_shape.rank - 1]) : 0;
-                        // Only use the row window when describe() agrees with the
+                        // Only use the window when describe() agrees with the
                         // dimensions used to build the plan. Some backends expose
                         // a non-row-addressable view shape; those safely use the
                         // full-record path instead.
-                        bool use_window = have_shape && var_shape.rank >= 2 && plan.src_rows > 0 && plan.src_j0 >= 0 &&
-                                          fny_global_full == plan.file_ny && fnx_global_full == plan.file_nx &&
-                                          plan.src_j0 + plan.src_rows <= fny_global_full;
-                        if (use_window) {
-                            bbox.rank = var_shape.rank;
-                            for (int d = 0; d < var_shape.rank; ++d) {
-                                bbox.offsets[d] = 0;
-                                bbox.extents[d] = var_shape.extents[d];
-                                bbox.strides[d] = 1;
-                            }
-                            bbox.offsets[var_shape.rank - 2] = plan.src_j0;
-                            bbox.extents[var_shape.rank - 2] = plan.src_rows;
-                        }
+                        bool use_window = have_shape && cece::io::plan_read_window(plan, var_shape, bbox);
                         amio_status_t rc = amio_read(read_dataset, input_var_name.c_str(), t_idx, use_window ? &bbox : nullptr, &slab_view);
                         if (rc != AMIO_OK && use_window) {
                             // A described hyperslab can still be unsupported by
@@ -1717,27 +1849,33 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             return false;
                         }
                         const int fny_view = static_cast<int>(read_shape.extents[read_shape.rank - 2]);
-                        const int fnx = static_cast<int>(read_shape.extents[read_shape.rank - 1]);
+                        const int fnx_view = static_cast<int>(read_shape.extents[read_shape.rank - 1]);
                         size_t total_elements = 1;
                         for (int d = 0; d < read_shape.rank; ++d) {
                             total_elements *= read_shape.extents[d];
                         }
-                        // Global source latitude count: the full grid the
-                        // downstream regrid indexes against. For a windowed read
-                        // this is the describe shape's lat extent; for a full read
-                        // it equals the view's lat extent.
-                        const int fny_global = use_window ? fny_global_full : fny_view;
-                        if (fny_global <= 0 || fnx <= 0) {
+                        // The block of the source grid the view covers, and the
+                        // source grid itself (what the downstream gates compare):
+                        // for a windowed read the grid is the describe shape's,
+                        // for a full read it is the view's.
+                        const int view_j0 = use_window ? static_cast<int>(bbox.offsets[bbox.rank - 2]) : 0;
+                        const int view_i0 = use_window ? static_cast<int>(bbox.offsets[bbox.rank - 1]) : 0;
+                        const int fny_global = use_window ? static_cast<int>(var_shape.extents[var_shape.rank - 2]) : fny_view;
+                        const int fnx_global = use_window ? static_cast<int>(var_shape.extents[var_shape.rank - 1]) : fnx_view;
+                        if (fny_global <= 0 || fnx_global <= 0 || fny_view <= 0 || fnx_view <= 0) {
                             failure_detail = "AMIO view has non-positive source geometry for '" + input_var_name + "'";
                             amio_release_view(slab_view);
                             return false;
                         }
-                        // View record geometry (windowed or full) and global record
-                        // geometry (what `out` is sized to).
-                        const size_t view_spatial = static_cast<size_t>(fny_view) * fnx;
+                        if (use_window && (fny_view != static_cast<int>(bbox.extents[bbox.rank - 2]) ||
+                                           fnx_view != static_cast<int>(bbox.extents[bbox.rank - 1]))) {
+                            failure_detail = "AMIO returned a view of another shape than the source window asked for '" + input_var_name + "'";
+                            amio_release_view(slab_view);
+                            return false;
+                        }
+                        // View record geometry (windowed or full).
+                        const size_t view_spatial = static_cast<size_t>(fny_view) * fnx_view;
                         const size_t view_record_elements = static_cast<size_t>(field_nlev) * view_spatial;
-                        const size_t global_spatial = static_cast<size_t>(fny_global) * fnx;
-                        const size_t global_record_elements = static_cast<size_t>(field_nlev) * global_spatial;
                         if (view_spatial == 0 || view_record_elements == 0 || total_elements % view_record_elements != 0) {
                             failure_detail = "AMIO field shape is incompatible with configured levels=" + std::to_string(field_nlev) + " for '" +
                                              input_var_name + "'";
@@ -1766,12 +1904,12 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             return false;
                         }
 
-                        // Widen the requested record (view-local, packed) once, then
-                        // scatter it into global geometry. Full read: window covers
-                        // every row, so this reduces to a straight widened copy.
-                        // Windowed read: place rows [src_j0, src_j0+src_rows) at
-                        // their global positions; untouched rows stay zero (and are
-                        // provably never referenced by the regrid).
+                        // Widen the requested record (view-local, packed) once; its
+                        // values then become the plan's record. Read with the
+                        // window of a window-relative plan they are that record as
+                        // they stand (moved, no second buffer). Otherwise the part
+                        // the plan uses is copied to its place and the rest of the
+                        // record stays zero.
                         const void* record_start = static_cast<const char*>(view_data) + view_offset * elem_size;
                         std::vector<double> widened_record;
                         if (!widen_amio_elements(record_start, slab_dtype, view_record_elements, var_scale, var_offset, widened_record)) {
@@ -1779,31 +1917,29 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
                             amio_release_view(slab_view);
                             return false;
                         }
-                        const int win_j0 = use_window ? plan.src_j0 : 0;
-                        const int win_rows = use_window ? plan.src_rows : fny_view;
-                        out.assign(global_record_elements, 0.0);
-                        for (int level = 0; level < field_nlev; ++level) {
-                            const size_t view_level_base = static_cast<size_t>(level) * view_spatial;
-                            const size_t global_level_base = static_cast<size_t>(level) * global_spatial;
-                            for (int wr = 0; wr < win_rows; ++wr) {
-                                const int gr = win_j0 + wr;
-                                if (gr < 0 || gr >= fny_global) {
-                                    continue;
-                                }
-                                const size_t src_row = view_level_base + static_cast<size_t>(wr) * fnx;
-                                const size_t dst_row = global_level_base + static_cast<size_t>(gr) * fnx;
-                                for (int i = 0; i < fnx; ++i) out[dst_row + i] = widened_record[src_row + i];
-                            }
-                        }
-                        slab_nx = fnx;
-                        slab_ny = fny_global;
                         amio_release_view(slab_view);
-                        CECE_LOG_DEBUG("[DRIVER] Read slab t=" + std::to_string(t_idx) + " for '" + input_var_name + "': window rows [" +
-                                       std::to_string(win_j0) + "," + std::to_string(win_j0 + win_rows) + ") of " + std::to_string(fny_global) + "x" +
-                                       std::to_string(fnx) + "x" + std::to_string(field_nlev) + " (global buffer " +
-                                       std::to_string(global_record_elements) + " elements, view " + std::to_string(view_record_elements) +
+                        if (fnx_global != plan.file_nx || fny_global != plan.file_ny) {
+                            // Not the grid the plan was built for (only a full read
+                            // gets here): hand the record on as it is; the regrid's
+                            // collective gate reports the mismatch on every rank.
+                            out = std::move(widened_record);
+                        } else if (!cece::io::fill_plan_record(plan, field_nlev, view_j0, fny_view, view_i0, fnx_view, std::move(widened_record),
+                                                               out)) {
+                            failure_detail = "the values read for '" + input_var_name + "' do not cover the regrid plan's source window";
+                            return false;
+                        }
+                        slab_nx = fnx_global;
+                        slab_ny = fny_global;
+                        CECE_LOG_DEBUG("[DRIVER] Read slab t=" + std::to_string(t_idx) + " for '" + input_var_name + "': rows [" +
+                                       std::to_string(view_j0) + "," + std::to_string(view_j0 + fny_view) + ") x columns [" +
+                                       std::to_string(view_i0) + "," + std::to_string(view_i0 + fnx_view) + ") of " + std::to_string(fny_global) +
+                                       "x" + std::to_string(fnx_global) + "x" + std::to_string(field_nlev) + " (record buffer " +
+                                       std::to_string(out.size()) + " elements, view " + std::to_string(view_record_elements) +
                                        ", records_in_view=" + std::to_string(records_in_view) + ", " + std::to_string(elem_size) + "-byte dtype " +
                                        std::to_string(static_cast<int>(slab_dtype)) + ")");
+                        cece::LogMemory("read end " + mem_label + " record=" + std::to_string(t_idx) + " window_rows=" + std::to_string(fny_view) +
+                                        " of " + std::to_string(fny_global) + " window_cols=" + std::to_string(fnx_view) + " of " +
+                                        std::to_string(fnx_global) + " buffer_elements=" + std::to_string(out.size()));
                         return true;
                     };
 
@@ -1947,11 +2083,11 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         // Throw a fatal error on AMIO read failures
         if (!read_success) {
             std::string detail = failure_detail.empty() ? "AMIO open/read failed (no detail)" : failure_detail;
-            CECE_LOG_ERROR("[FATAL ERROR] AMIO read failed for field '" + var_name + "' in file '" + input_file_path + "'. Reason: " + detail +
-                           ". Idealized fallback is disabled!");
+            CECE_LOG_ERROR("[FATAL ERROR] AMIO read failed for field '" + var_name + "' in file '" + input_file_path.string() +
+                           "'. Reason: " + detail + ". Idealized fallback is disabled!");
             return false;
         } else {
-            CECE_LOG_INFO("[DRIVER] AMIO read succeeded for field '" + var_name + "' - loaded real data from " + input_file_path);
+            CECE_LOG_INFO("[DRIVER] AMIO read succeeded for field '" + var_name + "' - loaded real data from " + input_file_path.string());
         }
 
         const size_t expected_ingest_size = static_cast<size_t>(field_nlev) * nx_ * band_.ny_local;
@@ -1985,6 +2121,7 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
         // them. No edit to IngestEmissionsInline itself is required.
         CECE_LOG_INFO("[DRIVER] Ingested field '" + var_name + "' with band shape " + std::to_string(nx_) + "x" + std::to_string(band_.ny_local) +
                       "x" + std::to_string(field_nlev));
+        cece::LogMemory("ingest end " + mem_label);
     }
 
     step_index_++;
@@ -1996,11 +2133,12 @@ bool CeceDriverOrchestrator::AdvanceTime(const std::string& time_iso8601, void* 
 extern std::unique_ptr<cece::CeceStandaloneWriter> g_standalone_writer;
 
 extern "C" {
-void cece_driver_create(const char* yaml_path, int path_len, int nx, int ny, int nz, const double* lon_coords, int lon_len, const double* lat_coords,
-                        int lat_len, int mpi_comm_f, void** driver_ptr_out, int* rc) {
+void cece_driver_create_block(const char* yaml_path, int path_len, int nx, int ny, int nz, const double* lon_coords, int lon_len,
+                              const double* lat_coords, int lat_len, const double* corner_lon_coords, int corner_lon_len,
+                              const double* corner_lat_coords, int corner_lat_len, int host_block, int mpi_comm_f, void** driver_ptr_out, int* rc) {
     if (rc) *rc = 0;
     try {
-        std::string path(yaml_path, path_len);
+        fs::path path = std::string(yaml_path, path_len);
 
         // 1. Pass custom parent communicator to AMIO
         amio_set_parent_communicator(static_cast<MPI_Fint>(mpi_comm_f));
@@ -2009,12 +2147,19 @@ void cece_driver_create(const char* yaml_path, int path_len, int nx, int ny, int
         MPI_Comm comm_c = MPI_Comm_f2c(static_cast<MPI_Fint>(mpi_comm_f));
 
         // 3. Create orchestrator using the custom communicator
-        auto* driver = new cece::CeceDriverOrchestrator(path, nx, ny, nz, lon_coords, lon_len, lat_coords, lat_len, comm_c);
+        auto* driver = new cece::CeceDriverOrchestrator(path, nx, ny, nz, lon_coords, lon_len, lat_coords, lat_len, corner_lon_coords, corner_lon_len,
+                                                        corner_lat_coords, corner_lat_len, host_block != 0, comm_c);
         *driver_ptr_out = static_cast<void*>(driver);
     } catch (const std::exception& e) {
         CECE_LOG_ERROR(std::string("cece_driver_create: ") + e.what());
         if (rc) *rc = -1;
     }
+}
+
+void cece_driver_create(const char* yaml_path, int path_len, int nx, int ny, int nz, const double* lon_coords, int lon_len, const double* lat_coords,
+                        int lat_len, int mpi_comm_f, void** driver_ptr_out, int* rc) {
+    cece_driver_create_block(yaml_path, path_len, nx, ny, nz, lon_coords, lon_len, lat_coords, lat_len, nullptr, 0, nullptr, 0, /*host_block=*/0,
+                             mpi_comm_f, driver_ptr_out, rc);
 }
 
 void cece_driver_advance_time(void* driver_ptr, const char* time_iso8601, int time_len, void* cece_core_data_ptr, int* rc) {

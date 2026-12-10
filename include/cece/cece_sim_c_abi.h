@@ -68,6 +68,15 @@ typedef struct CeceGridSpec {
     int lat_len;                ///< Number of elements in lat_coords.
     const char* gridspec_file;  ///< Optional path, may be NULL or empty.
     int gridspec_file_len;      ///< Length of gridspec_file (0 if NULL).
+    /* Host-block extension (zero/NULL for every other grid; value-initialize the struct). */
+    const double* corner_lon_coords;  ///< Explicit corners, (nx+1)*(ny+1), x fastest; NULL when absent.
+    int corner_lon_len;               ///< Number of elements in corner_lon_coords.
+    const double* corner_lat_coords;  ///< Explicit corners, (nx+1)*(ny+1), x fastest; NULL when absent.
+    int corner_lat_len;               ///< Number of elements in corner_lat_coords.
+    int host_block;                   ///< 1: one PET's DE block of a parent grid (no band decomposition).
+    int tile;                         ///< Parent-grid tile of the block (1-based), 0 otherwise.
+    int origin_i;                     ///< Tile-global index of the block's first cell along x (1-based).
+    int origin_j;                     ///< Tile-global index of the block's first cell along y (1-based).
 } CeceGridSpec;
 
 // NOLINTEND(modernize-use-using)
@@ -229,6 +238,40 @@ void cece_sim_create_from_esmf(const char* config_path, int path_len, int nx, in
                                const double* lat_coords, int lat_len, int mpi_comm_f, CeceSimulation** out_sim, int* rc);
 
 /**
+ * @brief Validate/normalize one PET's DE block of a multi-tile parent ESMF
+ * grid without building a simulation (the cap's host-block unit path).
+ *
+ * Centres are nx*ny and corners (nx+1)*(ny+1), both flattened x fastest.
+ * Wraps longitudes, converts radians when is_rad != 0, validates the shapes
+ * and the 1-based tile/origin indices. On success *rc == 0 and the
+ * normalized centre/corner arrays are written (probe-then-fill as in
+ * cece_sim_grid_from_esmf: NULL/short buffers return the required lengths);
+ * on a bad shape *rc < 0 with a logged diagnostic — never a silent fallback.
+ */
+void cece_sim_grid_from_esmf_block(int nx, int ny, int nz, int is_rad, const double* lon_coords, int lon_len, const double* lat_coords, int lat_len,
+                                   const double* corner_lon_coords, int corner_lon_len, const double* corner_lat_coords, int corner_lat_len, int tile,
+                                   int origin_i, int origin_j, double* lon_out, int lon_out_max, int* lon_len_out, double* lat_out, int lat_out_max,
+                                   int* lat_len_out, int* rc);
+
+/**
+ * @brief Build the simulation from one PET's DE block of a multi-tile parent
+ * ESMF grid (the coupled multi-tile branch): GridSpec::from_esmf_block +
+ * cece_sim_create in one call.
+ *
+ * The cap reads the DE-local centre block and corner block with
+ * ESMF_GridGetCoord and passes them unchanged; the block becomes the core's
+ * whole grid (no latitude-band decomposition) and the regrid destination
+ * carries the explicit corners. nz must come from the YAML. The MPI
+ * communicator is still used for the collective readiness gates, so every
+ * PET of the component must call this. On success *out_sim is set and
+ * *rc = 0; on failure *out_sim is NULL and *rc < 0.
+ */
+void cece_sim_create_from_esmf_block(const char* config_path, int path_len, int nx, int ny, int nz, int is_rad, const double* lon_coords, int lon_len,
+                                     const double* lat_coords, int lat_len, const double* corner_lon_coords, int corner_lon_len,
+                                     const double* corner_lat_coords, int corner_lat_len, int tile, int origin_i, int origin_j, int mpi_comm_f,
+                                     CeceSimulation** out_sim, int* rc);
+
+/**
  * @brief Bind a realized export field's ESMF-owned memory as the persistent
  * write-back target for `species` (the NUOPC coupling binder).
  *
@@ -256,6 +299,64 @@ void cece_sim_create_from_esmf(const char* config_path, int path_len, int nx, in
  * @param rc           0 on success, < 0 on failure.
  */
 void cece_sim_bind_export_field(CeceSimulation* sim, const char* species, int species_len, double* data_ptr, int nx, int ny_local, int nz, int* rc);
+
+/**
+ * @brief Read the registry units for an advertised diagnostic (NUOPC cap
+ * InitializeRealize).
+ *
+ * The cap calls this to stamp the ESMF field's Units attribute before
+ * NUOPC_Realize: metadata passed to NUOPC_Advertise is not observable on the
+ * state item (verified against ESMF 8.9.1), so the realized field is the
+ * first place a consumer can read it. `units` receives the
+ * NUL-terminated value; *units_len_out reports its length excluding the
+ * terminator. Truncation is an error (rc < 0), never silent. A name the
+ * config advertised but no scheme registered fails with rc < 0 and a logged
+ * diagnostic naming it — the realization-abort edge case.
+ */
+void cece_sim_diagnostic_units(CeceSimulation* sim, const char* name, int name_len, char* units, int units_max, int* units_len_out, int* rc);
+
+/** @brief Read the registry long name for an advertised diagnostic. Same
+ * semantics as cece_sim_diagnostic_units. */
+void cece_sim_diagnostic_long_name(CeceSimulation* sim, const char* name, int name_len, char* long_name, int long_name_max, int* long_name_len_out,
+                                   int* rc);
+
+/**
+ * @brief Bind a realized diagnostic field's ESMF-owned memory as the
+ * persistent write-back target (the NUOPC diagnostic binder).
+ *
+ * Mirrors cece_sim_bind_export_field for diagnostics. The registry view is
+ * rank-local while the ESMF field is band-shaped: each advance the core
+ * syncs the registry field and copies this rank's band-local values into
+ * `data_ptr`. The name MUST already be a registered or pending diagnostic,
+ * and (nx, ny_local, nz) MUST match this rank's band geometry — the facade
+ * owns the decomposition and verifies it, so a mismatch fails loudly.
+ * `data_ptr` is borrowed: ESMF owns the memory and the core MUST NOT free
+ * or reallocate it.
+ *
+ * @param sim          Handle from cece_sim_create*.
+ * @param name         Diagnostic name as advertised (state item name).
+ * @param name_len     Length of name (existing cece_core_* convention).
+ * @param data_ptr     The field's farrayPtr (ESMF-owned, band-shaped).
+ * @param nx           Field longitude extent (must match the core grid).
+ * @param ny_local     Field latitude extent (must match this rank's band).
+ * @param nz           Field vertical extent (must match the core grid).
+ * @param rc           0 on success, < 0 on failure.
+ */
+void cece_sim_bind_diagnostic_field(CeceSimulation* sim, const char* name, int name_len, double* data_ptr, int nx, int ny_local, int nz, int* rc);
+
+/**
+ * @brief Copy the registry's rank-local host values for a diagnostic into
+ * @p out (LayoutLeft flat order, nx*ny_local*nz doubles).
+ *
+ * Test-support entry point: the coupled integration test compares the
+ * realized ESMF export buffer against the registry's own host view for the
+ * same step. On a single rank the ESMF field spans the whole grid; with band
+ * decomposition it spans this rank's latitude band. The buffers must be
+ * element-for-element identical once the per-advance sync has run. *count_out reports the required element
+ * count even on failure. rc < 0 on an unallocated name or a too-small
+ * buffer.
+ */
+void cece_sim_diagnostic_host_copy(CeceSimulation* sim, const char* name, int name_len, double* out, int out_max, int* count_out, int* rc);
 
 /**
  * @brief Copy a connected import field's ESMF-owned host memory into the

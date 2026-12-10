@@ -150,6 +150,10 @@ target_link_libraries(ncvar_shape netCDF::netcdf)
 
 # --- Driver / configuration --------------------------------------------------
 cece_add_gtest(test_driver_configuration)
+# Diagnostics configuration surface: gated validation,
+# selection semantics, and cadence-key parsing. Framework-free parser tests,
+# same pattern as test_driver_configuration.
+cece_add_gtest(test_diagnostics_config)
 # NUOPC field-coupling config section (`nuopc:`) parsing and the path-based
 # C queries the Fortran cap uses during Advertise.
 cece_add_gtest(test_coupling_config PROPERTIES RESOURCE_LOCK cece_coupling_config_test_yaml)
@@ -160,7 +164,15 @@ cece_add_gtest(test_coupling_config PROPERTIES RESOURCE_LOCK cece_coupling_confi
 cece_add_gtest(test_driver_time_convention NO_AS_NEEDED)
 cece_add_gtest(test_driver_clock_management NO_CECE)
 cece_add_gtest(test_clock_operations_unit NO_CECE)
-cece_add_gtest(test_driver_integration_end_to_end NO_CECE)
+cece_add_gtest(
+  test_driver_integration_end_to_end
+  NO_CECE
+  PROPERTIES ENVIRONMENT "${CECE_TEST_MPI_ROOT_ENVIRONMENT}"
+)
+if(netCDF_FOUND)
+  # Real-driver diagnostics E2E inspects the produced NetCDF files directly.
+  target_link_libraries(test_driver_integration_end_to_end PRIVATE netCDF::netcdf)
+endif()
 cece_add_gtest(test_cece_ingestor)
 cece_add_gtest(test_cece_utils MAIN MPI_KOKKOS SOURCE_DIR_DEFINE PROPERTIES PROCESSORS 1)
 cece_add_gtest(test_numerical_equivalence MAIN MPI_KOKKOS)
@@ -170,7 +182,12 @@ cece_add_gtest(
   MAIN MPI_KOKKOS
   PROPERTIES PROCESSORS 1 RESOURCE_LOCK tmp_cece_writer_attr_test
 )
+# Diagnostic publication through the AMIO writer: real NetCDF
+# output, no ESMF required. Own main() initializes MPI + Kokkos.
+cece_add_gtest(test_diagnostics_writer MAIN OWN MPI_LAUNCHER PROPERTIES PROCESSORS 1)
 cece_add_gtest(test_rectilinear_gridspec MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+# Host block of a multi-tile parent grid: GridSpec::from_esmf_block and the explicit-corner block mesh.
+cece_add_gtest(test_grid_spec_block MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
 cece_add_gtest(test_regrid_method_resolution MAIN KOKKOS)
 cece_add_gtest(test_grid_geometry MAIN MPI_KOKKOS)
 cece_add_gtest(test_regrid_prerequisites MAIN KOKKOS)
@@ -205,6 +222,34 @@ target_compile_definitions(
   test_ccpp_readiness
   PRIVATE CECE_TEST_CONFIG="${PROJECT_SOURCE_DIR}/tests/cece_control_mock.yaml"
 )
+# OpenMP thread count from the host (the NUOPC cap's ESMF VM)
+cece_add_gtest(test_host_threads NO_CECE LINK cece_core)
+target_compile_definitions(
+  test_host_threads
+  PRIVATE CECE_TEST_CONFIG="${PROJECT_SOURCE_DIR}/tests/cece_control_mock.yaml"
+)
+
+# Log level of a run from CECE_LOG_LEVEL / cece_data.debug_level, and the
+# [MEM] debug records that measure memory per rank (CECE#202).
+cece_add_gtest(test_log_level_switch NO_CECE LINK cece_core)
+cece_add_gtest(test_memory_probe NO_CECE LINK cece_core)
+
+# One regrid plan for streams whose files carry the same source grid (CECE#202):
+# the shared key, and build_regrid_plan returning a published plan's copy.
+cece_add_gtest(test_shared_regrid_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+
+# The netCDF chunk cache input files are opened with (CECE#202): the scope that
+# sets and restores netCDF's default, and driver.netcdf_chunk_cache_bytes.
+cece_add_gtest(test_netcdf_chunk_cache)
+# What AMIO keeps in memory between a stream's reads (CECE#202): driver.amio_prefetch_depth 0 (no
+# look-ahead) and driver.amio_staging_max_idle_bytes, their parse, the manifest, and a real read.
+cece_add_gtest(test_amio_read_memory_settings MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+# A regrid plan whose weights are relative to the source window they use (CECE#202): the record a
+# plan applies to and its per-source-cell arrays have the window's size, not the source grid's.
+cece_add_gtest(test_window_relative_plan MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
+# Preparing only the part of a rectilinear source a host block can touch (CECE#202): the cells made
+# from the source's axes are the whole grid's, and a plan generated from them is the whole grid's.
+cece_add_gtest(test_source_window_mesh MAIN MPI_KOKKOS PROPERTIES PROCESSORS 1)
 
 # --- Physics schemes ---------------------------------------------------------
 # FENGSHA Dust Scheme Property Tests
@@ -221,6 +266,9 @@ cece_add_gtest(test_megan3 MAIN KOKKOS LINK ${RAPIDCHECK} SOURCE_DIR_DEFINE)
 cece_add_gtest(test_bdsnp MAIN KOKKOS LINK ${RAPIDCHECK})
 # Canonical BDSNP production-kernel regression tests
 cece_add_gtest(test_bdsnp_runtime MAIN KOKKOS)
+# GEOS-12 Sea Salt native Kokkos scheme tests
+cece_add_gtest(test_seasalt_geos12 MAIN KOKKOS)
+cece_add_gtest(test_seasalt_geos12_runtime MAIN KOKKOS)
 # HEMCO 3.12.1 MEGAN isoprene stateless source-conformance tests
 cece_add_gtest(test_hemco_megan_runtime MAIN KOKKOS SOURCE_DIR_DEFINE)
 # HEMCO 3.12.1 MEGAN synthetic global 4°×5° invariant tests
@@ -668,6 +716,53 @@ if(ESMF_FOUND)
   # gated on the Fortran language being enabled like the cap itself.
   if(CECE_HAS_FORTRAN)
     add_subdirectory(nuopc_coupling)
+  endif()
+
+  # Diagnostics-through-the-cap integration test.
+  # Hosts the production CECE cap under a minimal NUOPC_Driver, runs
+  # Initialize + one Advance against real ESMF, and asserts the advertised
+  # channel's Units/LongName and that the ESMF buffer equals the registry's
+  # host view for the same step. Links cece_nuopc_cap (production cap + cece +
+  # ESMF transitively), mirroring the coupling harness's link line.
+  #
+  # Two CTest cases, one process each: cece_core_finalize tears Kokkos down
+  # when CECE initialized it, and Kokkos cannot be re-initialized after
+  # finalization in one process, so the "values" and "optout" scenarios cannot
+  # share an executable run. Each passes its mode + rendered fixture.
+  if(CECE_HAS_FORTRAN)
+    add_executable(test_diagnostics_coupled test_diagnostics_coupled.F90)
+    set_target_properties(test_diagnostics_coupled PROPERTIES LINKER_LANGUAGE Fortran)
+    target_include_directories(
+      test_diagnostics_coupled
+      PRIVATE ${ESMF_INCLUDE_DIRS} ${CMAKE_BINARY_DIR}/modules
+    )
+    target_link_libraries(
+      test_diagnostics_coupled
+      PRIVATE cece_nuopc_cap cece ESMF::ESMF ${ESMF_LIBRARIES}
+    )
+    if(TARGET MPI::MPI_Fortran)
+      target_link_libraries(test_diagnostics_coupled PRIVATE MPI::MPI_Fortran)
+    endif()
+
+    foreach(_diag_case values optout)
+      add_test(
+        NAME test_diagnostics_coupled_${_diag_case}
+        COMMAND
+          ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1 $<TARGET_FILE:test_diagnostics_coupled>
+          ${_diag_case} ${CMAKE_CURRENT_SOURCE_DIR}/diag_coupled_${_diag_case}.yaml
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+      )
+      set_tests_properties(
+        test_diagnostics_coupled_${_diag_case}
+        PROPERTIES
+          ENVIRONMENT
+            "FI_PROVIDER=tcp;I_MPI_FABRICS=shm;OMPI_ALLOW_RUN_AS_ROOT=1;OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1"
+          TIMEOUT 300
+          LABELS np1
+          PROCESSORS 1
+          RESOURCE_LOCK cece_config_yaml
+      )
+    endforeach()
   endif()
 endif()
 

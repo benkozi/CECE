@@ -24,7 +24,6 @@
 #include <Kokkos_Core.hpp>
 #include <conf/value.hpp>
 #include <cstdlib>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <set>
@@ -33,11 +32,14 @@
 #include "cece/cece_config.hpp"
 #include "cece/cece_config_path.hpp"
 #include "cece/cece_diagnostics.hpp"
+#include "cece/cece_host_threads.hpp"
 #include "cece/cece_internal.hpp"
 #include "cece/cece_logger.hpp"
 #include "cece/cece_physics_factory.hpp"
 #include "cece/cece_stacking_engine.hpp"
 #include "cece/physics_scheme.hpp"
+
+namespace fs = std::filesystem;
 
 using namespace std::literals::string_literals;
 
@@ -78,31 +80,57 @@ void cece_core_initialize_p1(void** data_ptr_ptr, int* rc) {
 
     CECE_LOG_INFO("INFO: CECE Initialize Phase 1 (IPDv00p1) - Core initialization\n");
 
-    // 1. Initialize Kokkos if not already initialized
+    // 1. Parse YAML configuration (before Kokkos: driver.num_threads sets its thread count)
+    const fs::path config_path = cece::GetConfigFilePath();
+    CECE_LOG_INFO("INFO: Parsing "s + config_path.string() + "\n"s);
+    CECE_LOG_DEBUG("DEBUG: Full config path: '"s + config_path.string() + "'\n"s);
+    cece::CeceConfig config;
+    try {
+        config = cece::ParseConfig(config_path);
+        CECE_LOG_INFO("INFO: Configuration parsed successfully\n");
+        CECE_LOG_INFO("INFO: Found "s + std::to_string(config.species_layers.size()) + " emission species\n"s);
+        CECE_LOG_INFO("INFO: Found "s + std::to_string(config.physics_schemes.size()) + " physics schemes\n"s);
+    } catch (const std::exception& e) {
+        CECE_LOG_ERROR("ERROR in cece_core_initialize_p1: Failed to parse cece_config.yaml: "s + e.what() + "\n"s);
+        if (rc != nullptr) {
+            *rc = -1;
+        }
+        return;
+    } catch (...) {
+        CECE_LOG_ERROR("ERROR in cece_core_initialize_p1: Unknown error parsing cece_config.yaml\n");
+        if (rc != nullptr) {
+            *rc = -1;
+        }
+        return;
+    }
+
+    // 2. Initialize Kokkos if not already initialized. Threads: driver.num_threads,
+    // else the host's count (the NUOPC cap passes the PEs ESMF gives this PET),
+    // else OMP_NUM_THREADS, else the Kokkos default of every hardware thread.
+    const int host_count = cece::GetHostThreadCount();
+    const cece::HostThreadChoice choice = cece::ResolveHostThreads(config.driver_config.num_threads, host_count, std::getenv("OMP_NUM_THREADS"));
     bool kokkos_initialized_here = false;
     if (!Kokkos::is_initialized()) {
         CECE_LOG_INFO("INFO: Initializing Kokkos execution space\n");
 
         Kokkos::InitializationSettings args;
 
-        // Configure OpenMP threads if enabled
 #ifdef KOKKOS_ENABLE_OPENMP
-        const char* num_threads = std::getenv("OMP_NUM_THREADS");
-        if (num_threads != nullptr) {
-            char* end;
-            long threads = std::strtol(num_threads, &end, 10);
-            if (end != num_threads && *end == '\0' && threads > 0) {
-                if (threads > std::numeric_limits<int>::max()) {
-                    CECE_LOG_WARNING("INFO: OMP_NUM_THREADS value "s + std::to_string(threads) + " exceeds INT_MAX; "s + "clamping to "s +
-                                     std::to_string(std::numeric_limits<int>::max()) + "\n"s);
-                    threads = std::numeric_limits<int>::max();
-                }
-                args.set_num_threads(static_cast<int>(threads));
-                CECE_LOG_INFO("INFO: Setting OpenMP threads to "s + std::to_string(threads) + "\n"s);
-            }
+        if (choice.threads > 0) {
+            args.set_num_threads(choice.threads);
+        }
+        if (choice.source == "config") {
+            CECE_LOG_INFO("CECE: Kokkos OpenMP threads "s + std::to_string(choice.threads) + " (source config, driver.num_threads)\n"s);
+        } else if (choice.source == "vm") {
+            CECE_LOG_INFO("CECE: Kokkos OpenMP threads "s + std::to_string(choice.threads) + " (PEs on this PET "s + std::to_string(host_count) +
+                          ", source vm)\n"s);
+        } else if (choice.threads > 0) {
+            CECE_LOG_INFO("CECE: Kokkos OpenMP threads "s + std::to_string(choice.threads) + " (source OMP_NUM_THREADS)\n"s);
         } else {
-            // Default to all available threads if not specified
-            CECE_LOG_INFO("INFO: OMP_NUM_THREADS not set - using all available threads\n");
+            CECE_LOG_INFO("CECE: Kokkos OpenMP threads: all available (OMP_NUM_THREADS not set)\n");
+        }
+        if (choice.source != "OMP_NUM_THREADS" && std::getenv("OMP_NUM_THREADS") != nullptr) {
+            CECE_LOG_INFO("INFO: OMP_NUM_THREADS="s + std::getenv("OMP_NUM_THREADS") + " ignored (source "s + choice.source + ")\n"s);
         }
 #endif
 
@@ -167,38 +195,17 @@ void cece_core_initialize_p1(void** data_ptr_ptr, int* rc) {
     } else {
         CECE_LOG_INFO("INFO: Kokkos already initialized - using existing instance\n");
         CECE_LOG_INFO("INFO: Default execution space: "s + Kokkos::DefaultExecutionSpace::name() + "\n"s);
-    }
-
-    // 2. Parse YAML configuration
-    const std::string config_path = cece::GetConfigFilePath();
-    CECE_LOG_INFO("INFO: Parsing "s + config_path + "\n"s);
-    CECE_LOG_DEBUG("DEBUG: Full config path: '"s + config_path + "'\n"s);
-    cece::CeceConfig config;
-    try {
-        config = cece::ParseConfig(config_path);
-        CECE_LOG_INFO("INFO: Configuration parsed successfully\n");
-        CECE_LOG_INFO("INFO: Found "s + std::to_string(config.species_layers.size()) + " emission species\n"s);
-        CECE_LOG_INFO("INFO: Found "s + std::to_string(config.physics_schemes.size()) + " physics schemes\n"s);
-    } catch (const std::exception& e) {
-        CECE_LOG_ERROR("ERROR in cece_core_initialize_p1: Failed to parse cece_config.yaml: "s + e.what() + "\n"s);
-        if (rc != nullptr) {
-            *rc = -1;
+        // Another component initialized Kokkos; it cannot be narrowed now, so
+        // refuse an instance running more threads than CECE was given.
+        const int requested = choice.source == "config" || choice.source == "vm" ? choice.threads : 0;
+        const std::string mismatch = cece::CheckExistingConcurrency(requested, Kokkos::DefaultHostExecutionSpace().concurrency());
+        if (!mismatch.empty()) {
+            CECE_LOG_ERROR("ERROR in cece_core_initialize_p1: "s + mismatch + "\n"s);
+            if (rc != nullptr) {
+                *rc = -1;
+            }
+            return;
         }
-        // Clean up Kokkos if we initialized it
-        if (kokkos_initialized_here && Kokkos::is_initialized()) {
-            Kokkos::finalize();
-        }
-        return;
-    } catch (...) {
-        CECE_LOG_ERROR("ERROR in cece_core_initialize_p1: Unknown error parsing cece_config.yaml\n");
-        if (rc != nullptr) {
-            *rc = -1;
-        }
-        // Clean up Kokkos if we initialized it
-        if (kokkos_initialized_here && Kokkos::is_initialized()) {
-            Kokkos::finalize();
-        }
-        return;
     }
 
     // 3. Allocate CeceInternalData structure
@@ -225,8 +232,31 @@ void cece_core_initialize_p1(void** data_ptr_ptr, int* rc) {
     internal_data->unique_input_fields.assign(unique_fields.begin(), unique_fields.end());
     CECE_LOG_INFO("INFO: Found "s + std::to_string(internal_data->unique_input_fields.size()) + " unique input fields required\n"s);
 
-    // 4. Initialize PhysicsFactory and instantiate all physics schemes
-    CECE_LOG_INFO("INFO: Initializing physics schemes\n");
+    // 4. Initialize DiagnosticManager
+    CECE_LOG_INFO("INFO: Initializing DiagnosticManager");
+    try {
+        internal_data->diagnostic_manager = std::make_unique<cece::CeceDiagnosticManager>();
+        std::vector<std::string> species_names;
+        species_names.reserve(config.species_layers.size());
+        for (const auto& [name, layers] : config.species_layers) {
+            species_names.push_back(name);
+        }
+        internal_data->diagnostic_manager->SetReservedNames(std::move(species_names));
+        CECE_LOG_INFO("INFO: DiagnosticManager initialized successfully");
+    } catch (const std::exception& e) {
+        CECE_LOG_ERROR("ERROR: Failed to initialize DiagnosticManager: "s + e.what());
+        if (rc != nullptr) {
+            *rc = -1;
+        }
+        delete internal_data;
+        if (kokkos_initialized_here && Kokkos::is_initialized()) {
+            Kokkos::finalize();
+        }
+        return;
+    }
+
+    // 5. Initialize PhysicsFactory and instantiate all physics schemes
+    CECE_LOG_INFO("INFO: Initializing physics schemes");
     for (const auto& scheme_config : config.physics_schemes) {
         try {
             CECE_LOG_INFO("INFO: Creating physics scheme: "s + scheme_config.name + "\n"s);
@@ -245,10 +275,9 @@ void cece_core_initialize_p1(void** data_ptr_ptr, int* rc) {
             }
 
             // Initialize the scheme with its configuration
-            // Note: DiagnosticManager will be initialized next, so we pass nullptr for now
-            // Schemes will be re-initialized with the diagnostic manager in Phase 2 if needed
-            CECE_LOG_INFO("INFO: Initializing physics scheme: "s + scheme_config.name + "\n"s);
-            scheme->Initialize(scheme_config.options, nullptr);
+            // The manager records declarations until Phase 2 sets the grid.
+            CECE_LOG_INFO("INFO: Initializing physics scheme: "s + scheme_config.name);
+            scheme->Initialize(scheme_config.options, internal_data->diagnostic_manager.get());
 
             internal_data->active_schemes.push_back(std::move(scheme));
             CECE_LOG_INFO("INFO: Successfully initialized physics scheme: "s + scheme_config.name + "\n"s);
@@ -267,30 +296,13 @@ void cece_core_initialize_p1(void** data_ptr_ptr, int* rc) {
 
     CECE_LOG_INFO("INFO: Successfully initialized "s + std::to_string(internal_data->active_schemes.size()) + " physics schemes\n"s);
 
-    // 5. Initialize StackingEngine
-    CECE_LOG_INFO("INFO: Initializing StackingEngine\n");
+    // 6. Initialize StackingEngine
+    CECE_LOG_INFO("INFO: Initializing StackingEngine");
     try {
         internal_data->stacking_engine = std::make_unique<cece::StackingEngine>(config);
         CECE_LOG_INFO("INFO: StackingEngine initialized successfully\n");
     } catch (const std::exception& e) {
         CECE_LOG_ERROR("ERROR: Failed to initialize StackingEngine: "s + e.what() + "\n"s);
-        if (rc != nullptr) {
-            *rc = -1;
-        }
-        delete internal_data;
-        if (kokkos_initialized_here && Kokkos::is_initialized()) {
-            Kokkos::finalize();
-        }
-        return;
-    }
-
-    // 6. Initialize DiagnosticManager
-    CECE_LOG_INFO("INFO: Initializing DiagnosticManager\n");
-    try {
-        internal_data->diagnostic_manager = std::make_unique<cece::CeceDiagnosticManager>();
-        CECE_LOG_INFO("INFO: DiagnosticManager initialized successfully\n");
-    } catch (const std::exception& e) {
-        CECE_LOG_ERROR("ERROR: Failed to initialize DiagnosticManager: "s + e.what() + "\n"s);
         if (rc != nullptr) {
             *rc = -1;
         }

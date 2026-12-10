@@ -79,6 +79,11 @@ if(CECE_HAS_FORTRAN AND CMAKE_Fortran_COMPILER_ID STREQUAL "IntelLLVM")
   set(CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -fp-model=precise")
 endif()
 
+# What CECE's Fortran sources need from the compiler (GNU: no limit on the length of a line).
+if(CECE_HAS_FORTRAN)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceFortranFlags.cmake")
+endif()
+
 # --- Dependencies ---
 #
 # Every external dependency is discovered with find_package() first; FetchContent
@@ -101,6 +106,19 @@ function(cece_register_dep name provider)
   set_property(GLOBAL APPEND PROPERTY CECE_DEP_SUMMARY "${name}: ${provider}")
   message(STATUS "CECE dependency ${name}: ${provider}")
 endfunction()
+
+# Dependency sources fetched ahead of time by scripts/fetch_deps.sh, for hosts
+# whose software stack lacks Kokkos, Kokkos Kernels and ArborX and whose builds
+# have no network (HPC compute nodes). The file holds one
+# FETCHCONTENT_SOURCE_DIR_<NAME> cache entry per source, so the FetchContent
+# fallbacks below take those directories and download nothing. It is read from
+# this directory (CECE may be a subdirectory of a host model), and an entry that
+# is already in the cache (-C <prefix>/cece-deps.cmake, -D) takes precedence.
+set(_cece_deps_file "${CMAKE_CURRENT_SOURCE_DIR}/deps/cece-deps.cmake")
+if(EXISTS "${_cece_deps_file}")
+  include("${_cece_deps_file}")
+  cece_register_dep("fetched sources" "${CMAKE_CURRENT_SOURCE_DIR}/deps")
+endif()
 
 # Check for OpenMP availability to set generic defaults
 find_package(OpenMP QUIET)
@@ -242,6 +260,10 @@ endif()
 
 find_package(yaml-cpp 0.8 CONFIG QUIET)
 
+# The namespace of the yaml-cpp CECE builds itself: its own, so that it can be
+# linked beside the yaml-cpp inside a static ESMF.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceYamlCppNamespace.cmake")
+
 if(TARGET yaml-cpp::yaml-cpp)
   cece_register_dep("yaml-cpp" "system ${yaml-cpp_VERSION} (${yaml-cpp_DIR})")
   # Have HELM CONF reuse the same installation instead of its own FetchContent.
@@ -279,14 +301,44 @@ else()
     )
   endif()
   FetchContent_MakeAvailable(yaml-cpp)
+  cece_isolate_yaml_cpp(yaml-cpp)
   if(NOT TARGET yaml-cpp::yaml-cpp)
     add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
   endif()
   cece_register_dep("yaml-cpp" "${_cece_yaml_cpp_provider}")
 endif()
 
+# Kokkos Kernels options that must be in the cache before HELM AXIS adds it.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceKokkosKernelsOptions.cmake")
+
+# What kind of library cece_core and cece_driver are: shared when CECE is built
+# alone, the host's kind when CECE is a component of a host model. Decided here,
+# before HELM is added, because HELM's logs and amio take the same kind.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CeceLibraryType.cmake")
+
 # HELM Ingestion (subdirectories added individually because HELM has no root CMakeLists)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/helm/libs/tick/CMakeLists.txt")
+  # logs and amio are the two HELM libraries with a kind of their own (shared
+  # unless told otherwise). In a static host they have to be static too: a host
+  # such as the UFS weather model copies its executable out of the build tree
+  # and deletes the tree, and a shared liblogs or libamio would be left behind
+  # there, with the executable's run path pointing at it.
+  set(
+    LOGS_LIBRARY_TYPE
+    "${CECE_LIBRARY_KIND}"
+    CACHE STRING
+    "Library type of HELM logs (set by CECE from CECE_LIBRARY_TYPE)"
+    FORCE
+  )
+  set(
+    AMIO_LIBRARY_TYPE
+    "${CECE_LIBRARY_KIND}"
+    CACHE STRING
+    "Library type of HELM amio (set by CECE from CECE_LIBRARY_TYPE)"
+    FORCE
+  )
+  message(STATUS "CECE HELM libraries (logs, amio): ${CECE_LIBRARY_KIND}")
+
   set(HELM_BUILD_TESTING_SAVE ${BUILD_TESTING})
   set(BUILD_TESTING OFF)
 
@@ -461,7 +513,7 @@ set(
   src/core/cece_physics_factory.cpp
   src/core/cece_provenance.cpp
   src/core/physics/cece_native_example.cpp
-  src/core/physics/cece_sea_salt.cpp
+  src/core/physics/cece_example_diagnostic_computation.cpp
   src/core/physics/cece_megan.cpp
   src/core/physics/cece_dms.cpp
   src/core/physics/cece_lightning.cpp
@@ -469,6 +521,7 @@ set(
   src/core/physics/cece_dust.cpp
   src/core/physics/cece_fengsha.cpp
   src/core/physics/cece_ginoux.cpp
+  src/core/physics/cece_seasalt_geos12.cpp
   src/core/physics/cece_k14.cpp
   src/core/physics/cece_volcano.cpp
   src/core/physics/cece_speciation_config.cpp
@@ -479,6 +532,7 @@ set(
   src/core/physics/cece_bdsnp.cpp
   src/core/cece_data_ingestor.cpp
   src/core/cece_diagnostic_manager.cpp
+  src/core/cece_diagnostic_api.cpp
   src/core/cece_io.cpp
   src/core/cece_core_driver_config.cpp
   src/core/cece_core_realize.cpp
@@ -489,9 +543,12 @@ set(
   src/core/cece_core_run.cpp
   src/core/cece_core_finalize.cpp
   src/core/cece_config_path.cpp
+  src/core/cece_host_threads.cpp
   src/core/cece_c_api.cpp
   src/core/cece_config_validator.cpp
   src/core/cece_run_info.cpp
+  src/core/cece_log_level.cpp
+  src/core/cece_memory_probe.cpp
 )
 
 if(CECE_HAS_FORTRAN)
@@ -499,8 +556,6 @@ if(CECE_HAS_FORTRAN)
     APPEND CECE_CORE_SRCS
     src/core/physics/cece_fortran_bridge.cpp
     src/core/physics/legacy_fortran.F90
-    src/core/physics/cece_sea_salt_fortran_bridge.cpp
-    src/core/physics/sea_salt_kernel.F90
     src/core/physics/cece_dms_fortran_bridge.cpp
     src/core/physics/dms_kernel.F90
     src/core/physics/cece_lightning_fortran_bridge.cpp
@@ -515,7 +570,9 @@ if(CECE_HAS_FORTRAN)
   )
 endif()
 
-add_library(cece_core SHARED ${CECE_CORE_SRCS})
+# CECE_LIBRARY_KIND comes from cmake/CeceLibraryType.cmake, included before the
+# HELM libraries are added.
+add_library(cece_core ${CECE_LIBRARY_KIND} ${CECE_CORE_SRCS})
 
 if(CECE_HAS_FORTRAN)
   set_target_properties(
@@ -568,14 +625,16 @@ target_compile_definitions(cece_core PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX)
 
 add_library(
   cece_driver
-  SHARED
+  ${CECE_LIBRARY_KIND}
   src/driver/cece_helm_graph.cpp
   src/driver/cece_grid_geometry.cpp
   src/driver/cece_regridder_utils.cpp
+  src/driver/cece_source_window.cpp
   src/driver/cece_standalone_writer.cpp
   src/driver/cece_core_local_time_init.cpp
   src/driver/cece_core_writer_init.cpp
   src/driver/cece_amio_utils.cpp
+  src/driver/cece_netcdf_chunk_cache.cpp
   src/driver/cece_calendar.cpp
   src/driver/cece_time_indexing.cpp
   src/driver/cece_driver_earthaccess.cpp
@@ -751,22 +810,43 @@ else()
 endif()
 
 # --- Standalone Driver Executable ---
-add_executable(cece_standalone_driver src/main.cpp)
-target_link_libraries(
-  cece_standalone_driver
-  PRIVATE
-    cece
-    HELM::DAGR
-    HELM::SPAN
-    HELM::TICK
-    AMIO::amio_core
-    HELM::AXIS
-    HELM::BLEND
-    Kokkos::kokkos
-    conf
-    yaml-cpp
-    MPI::MPI_CXX
-)
+# Not part of a host model's build: it is a program of CECE's own, and its link
+# is a C++ link against the host's ESMF target (see cmake/CeceLibraryType.cmake).
+# The tests run it, so a build with the tests has it whatever CECE is part of.
+if(CECE_TOP_LEVEL OR CECE_BUILD_TESTING)
+  add_executable(cece_standalone_driver src/main.cpp)
+  target_link_libraries(
+    cece_standalone_driver
+    PRIVATE
+      cece
+      HELM::DAGR
+      HELM::SPAN
+      HELM::TICK
+      AMIO::amio_core
+      HELM::AXIS
+      HELM::BLEND
+      Kokkos::kokkos
+      conf
+      yaml-cpp
+      MPI::MPI_CXX
+  )
+else()
+  message(STATUS "CECE standalone driver: left out (CECE is a component of ${CMAKE_PROJECT_NAME})")
+endif()
+
+if(TARGET test_driver_integration_end_to_end)
+  string(JOIN " " _cece_diagnostics_mpi_preflags ${MPIEXEC_PREFLAGS})
+  add_dependencies(test_driver_integration_end_to_end cece_standalone_driver)
+  target_compile_definitions(
+    test_driver_integration_end_to_end
+    PRIVATE
+      CECE_DIAGNOSTICS_DRIVER="$<TARGET_FILE:cece_standalone_driver>"
+      CECE_DIAGNOSTICS_CONFIG="${PROJECT_SOURCE_DIR}/examples/cece_config_diagnostics.yaml"
+      CECE_DIAGNOSTICS_MPIEXEC="${MPIEXEC_EXECUTABLE}"
+      CECE_DIAGNOSTICS_MPI_NP_FLAG="${MPIEXEC_NUMPROC_FLAG}"
+      CECE_DIAGNOSTICS_MPI_PREFLAGS="${_cece_diagnostics_mpi_preflags}"
+  )
+endif()
 
 # --- Dependency Resolution Summary ---
 get_property(_cece_dep_summary GLOBAL PROPERTY CECE_DEP_SUMMARY)
