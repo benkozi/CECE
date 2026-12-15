@@ -2,6 +2,16 @@
 
 CECE provides several Python scripts to facilitate data management, configuration migration, and visualization of the emission stacking process.
 
+## Build Support
+
+### `fetch_deps.sh`
+Fetches the sources of Kokkos, Kokkos Kernels and ArborX into `deps/`, so that CECE configures and builds where the software stack lacks them and there is no network. CECE's `CMakeLists.txt` reads what it fetched by itself. See [Building Without a Network](users-guide.md#building-without-a-network-hpc-compute-nodes).
+```bash
+./scripts/fetch_deps.sh                # into deps/; no configure argument needed
+./scripts/fetch_deps.sh --prefix DIR   # elsewhere; configure with -C DIR/cece-deps.cmake
+./scripts/fetch_deps.sh --list         # print name, repository and ref; fetch nothing
+```
+
 ## Data Management
 
 ### `download_hemco_data.py`

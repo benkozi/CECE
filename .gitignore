@@ -1,5 +1,9 @@
 # Build directories
 build*/
+*.mod
+
+# Dependency sources fetched by scripts/fetch_deps.sh (the default prefix)
+/deps/
 
 # Generated output files
 cece_output/

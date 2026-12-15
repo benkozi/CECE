@@ -7,8 +7,12 @@
 
 #include <filesystem>
 #include <sstream>
+#include <stdexcept>
 
+#include "cece/cece_date_tokens.hpp"
 #include "cece/cece_logger.hpp"
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -106,9 +110,9 @@ void ConfigValidator::ValidateLayers(const conf::Value& config, ValidationResult
             result.errors.push_back({"layers[" + std::to_string(i) + "].file", "Layer file path is missing",
                                      "Add a 'file' field with the path to the emission data file"});
         } else {
-            std::string file_path = layer["file"].as_string();
+            fs::path file_path = layer["file"].as_string();
             if (!FileExists(file_path)) {
-                result.errors.push_back({"layers[" + std::to_string(i) + "].file", "File not found: " + file_path,
+                result.errors.push_back({"layers[" + std::to_string(i) + "].file", "File not found: " + file_path.string(),
                                          "Verify the file path is correct and the file exists"});
             }
         }
@@ -168,10 +172,10 @@ void ConfigValidator::ValidateDataStreams(const conf::Value& config, ValidationR
     const auto& cece_data = config["cece_data"];
 
     if (cece_data["streams_yaml"]) {
-        std::string streams_file = cece_data["streams_yaml"].as_string();
+        fs::path streams_file = cece_data["streams_yaml"].as_string();
         if (!FileExists(streams_file)) {
-            result.errors.push_back(
-                {"cece_data.streams_yaml", "Streams file not found: " + streams_file, "Verify the streams file path is correct and the file exists"});
+            result.errors.push_back({"cece_data.streams_yaml", "Streams file not found: " + streams_file.string(),
+                                     "Verify the streams file path is correct and the file exists"});
         }
     }
 
@@ -180,6 +184,33 @@ void ConfigValidator::ValidateDataStreams(const conf::Value& config, ValidationR
         if (!std::filesystem::exists(data_root)) {
             result.errors.push_back({"cece_data.data_root", "Data root directory not found: " + data_root,
                                      "Verify the data root path is correct and the directory exists"});
+        }
+    }
+
+    const auto streams = cece_data["streams"];
+    if (!streams || streams.kind() != conf::Node_Kind::Sequence) return;
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        const auto stream = streams[i];
+        if (stream.kind() != conf::Node_Kind::Map || stream["source"].string_or("") == "earthaccess") continue;
+        const auto file = stream["file"];
+        if (!file) continue;
+        const std::string field = "cece_data.streams[" + std::to_string(i) + "].file";
+        const bool is_list = file.kind() == conf::Node_Kind::Sequence;
+        const auto validate_path = [&](const conf::Value& entry, const std::string& location) {
+            if (entry.kind() != conf::Node_Kind::Scalar) return;
+            const std::string path = entry.as_string();
+            if (path.find('%') == std::string::npos) return;
+            try {
+                validate_stream_file_pattern(path, stream["yearFirst"].int_or(0), stream["yearLast"].int_or(0), stream["yearAlign"].int_or(0),
+                                             location, is_list);
+            } catch (const std::invalid_argument& error) {
+                result.errors.push_back({location, error.what(), "Correct the file pattern or the date-templated stream options"});
+            }
+        };
+        if (is_list) {
+            for (std::size_t j = 0; j < file.size(); ++j) validate_path(file[j], field + "[" + std::to_string(j) + "]");
+        } else {
+            validate_path(file, field);
         }
     }
 }
@@ -219,9 +250,9 @@ void ConfigValidator::ValidateOutput(const conf::Value& config, ValidationResult
     const auto& output = config["output"];
 
     if (output["directory"]) {
-        std::string dir = output["directory"].as_string();
+        fs::path dir = output["directory"].as_string();
         if (!DirectoryIsWritable(dir)) {
-            result.warnings.push_back("output.directory: Directory not writable or does not exist: " + dir);
+            result.warnings.push_back("output.directory: Directory not writable or does not exist: " + dir.string());
         }
     }
 
@@ -257,11 +288,11 @@ void ConfigValidator::ValidateOutput(const conf::Value& config, ValidationResult
     }
 }
 
-bool ConfigValidator::FileExists(const std::string& path) {
+bool ConfigValidator::FileExists(const fs::path& path) {
     return std::filesystem::exists(path) && std::filesystem::is_regular_file(path);
 }
 
-bool ConfigValidator::DirectoryIsWritable(const std::string& path) {
+bool ConfigValidator::DirectoryIsWritable(const fs::path& path) {
     if (!std::filesystem::exists(path)) {
         return true;  // Directory doesn't exist yet, can be created
     }
