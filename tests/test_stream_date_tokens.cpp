@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -37,39 +38,58 @@ double FieldValue(int day, int hour, int j, int i) {
     return 100.0 * day + hour + 0.25 * i + 0.125 * j;
 }
 
-// One file of hourly records for days [first_day, first_day + n_days), with
-// time referenced to the first day's midnight.
-bool WriteRecords(const fs::path& path, int first_day, int n_days, int records_per_day = kRecordsPerDay) {
+// A record stamped `hour` hours after the midnight of day `day` (an index into kDays).
+struct Stamp {
+    int day;
+    int hour;
+};
+
+// One file holding @p stamps, with time and optional CF bounds in hours from @p ref_day.
+bool WriteStamps(const fs::path& path, int ref_day, const std::vector<Stamp>& stamps, const std::vector<double>& bounds = {}) {
+    if (!bounds.empty() && bounds.size() != stamps.size() * 2) return false;
     int ncid = -1;
     if (nc_create(path.c_str(), NC_NETCDF4 | NC_CLOBBER, &ncid) != NC_NOERR) return false;
-    const int nt = n_days * records_per_day;
+    const int nt = static_cast<int>(stamps.size());
     int t_dim = -1, y_dim = -1, x_dim = -1;
     nc_def_dim(ncid, "time", NC_UNLIMITED, &t_dim);
     nc_def_dim(ncid, "lat", kNy, &y_dim);
     nc_def_dim(ncid, "lon", kNx, &x_dim);
-    int t_var = -1, y_var = -1, x_var = -1, f_var = -1;
+    int t_var = -1, y_var = -1, x_var = -1, f_var = -1, b_var = -1;
     nc_def_var(ncid, "time", NC_DOUBLE, 1, &t_dim, &t_var);
     nc_def_var(ncid, "lat", NC_DOUBLE, 1, &y_dim, &y_var);
     nc_def_var(ncid, "lon", NC_DOUBLE, 1, &x_dim, &x_var);
     const int dims[] = {t_dim, y_dim, x_dim};
     nc_def_var(ncid, "FLUX", NC_DOUBLE, 3, dims, &f_var);
-    const std::string day = kDays[first_day];
+    const std::string day = kDays[ref_day];
     const std::string units = "hours since " + day.substr(0, 4) + "-" + day.substr(4, 2) + "-" + day.substr(6, 2) + " 00:00:00";
     nc_put_att_text(ncid, t_var, "units", units.size(), units.c_str());
     nc_put_att_text(ncid, t_var, "calendar", 9, "gregorian");
     nc_put_att_text(ncid, y_var, "units", 13, "degrees_north");
     nc_put_att_text(ncid, x_var, "units", 12, "degrees_east");
+    if (!bounds.empty()) {
+        int b_dim = -1;
+        if (nc_def_dim(ncid, "nv", 2, &b_dim) != NC_NOERR) {
+            nc_close(ncid);
+            return false;
+        }
+        const int b_dims[] = {t_dim, b_dim};
+        const std::string b_name = "time_bounds";
+        if (nc_def_var(ncid, b_name.c_str(), NC_DOUBLE, 2, b_dims, &b_var) != NC_NOERR ||
+            nc_put_att_text(ncid, t_var, "bounds", b_name.size(), b_name.c_str()) != NC_NOERR) {
+            nc_close(ncid);
+            return false;
+        }
+    }
     nc_enddef(ncid);
 
     std::vector<double> lat(kNy), lon(kNx), time(nt), flux(static_cast<size_t>(nt) * kNy * kNx);
     for (int j = 0; j < kNy; ++j) lat[j] = -90.0 + (j + 0.5) * 180.0 / kNy;
     for (int i = 0; i < kNx; ++i) lon[i] = -180.0 + (i + 0.5) * 360.0 / kNx;
     for (int t = 0; t < nt; ++t) {
-        const int hour = (t % records_per_day) * kRecordsPerDay / records_per_day;
-        time[t] = (t / records_per_day) * kRecordsPerDay + hour;
+        time[t] = (stamps[t].day - ref_day) * kRecordsPerDay + stamps[t].hour;
         for (int j = 0; j < kNy; ++j) {
             for (int i = 0; i < kNx; ++i) {
-                flux[(static_cast<size_t>(t) * kNy + j) * kNx + i] = FieldValue(first_day + t / records_per_day, hour, j, i);
+                flux[(static_cast<size_t>(t) * kNy + j) * kNx + i] = FieldValue(stamps[t].day, stamps[t].hour, j, i);
             }
         }
     }
@@ -78,7 +98,28 @@ bool WriteRecords(const fs::path& path, int first_day, int n_days, int records_p
     bool ok = nc_put_var_double(ncid, y_var, lat.data()) == NC_NOERR && nc_put_var_double(ncid, x_var, lon.data()) == NC_NOERR &&
               nc_put_vara_double(ncid, t_var, start, count, time.data()) == NC_NOERR &&
               nc_put_vara_double(ncid, f_var, start, count, flux.data()) == NC_NOERR;
+    if (!bounds.empty()) {
+        const size_t b_count[] = {static_cast<size_t>(nt), 2};
+        ok = ok && nc_put_vara_double(ncid, b_var, start, b_count, bounds.data()) == NC_NOERR;
+    }
     return nc_close(ncid) == NC_NOERR && ok;
+}
+
+// Stamps on day @p day at hours [first_hour, last_hour].
+std::vector<Stamp> Hours(int day, int first_hour, int last_hour) {
+    std::vector<Stamp> stamps;
+    for (int hour = first_hour; hour <= last_hour; ++hour) stamps.push_back({day, hour});
+    return stamps;
+}
+
+// One file of hourly records for days [first_day, first_day + n_days), with
+// time referenced to the first day's midnight.
+bool WriteRecords(const fs::path& path, int first_day, int n_days, int records_per_day = kRecordsPerDay) {
+    std::vector<Stamp> stamps;
+    for (int t = 0; t < n_days * records_per_day; ++t) {
+        stamps.push_back({first_day + t / records_per_day, (t % records_per_day) * kRecordsPerDay / records_per_day});
+    }
+    return WriteStamps(path, first_day, stamps);
 }
 
 std::vector<double> ReadValues(const fs::path& path, const std::string& variable) {
@@ -119,6 +160,19 @@ std::string ReadText(const fs::path& path) {
     std::ostringstream text;
     text << in.rdbuf();
     return text.str();
+}
+
+// Each of the @p steps outputs in @p actual matches @p expected bit for bit.
+void ExpectSameOutputs(const fs::path& actual, const fs::path& expected, size_t steps) {
+    const auto actual_files = OutputFiles(actual);
+    const auto expected_files = OutputFiles(expected);
+    ASSERT_EQ(actual_files.size(), steps);
+    ASSERT_EQ(expected_files.size(), steps);
+    for (size_t k = 0; k < steps; ++k) {
+        const auto values = ReadValues(actual_files[k], "flux");
+        ASSERT_FALSE(values.empty()) << actual_files[k];
+        EXPECT_EQ(values, ReadValues(expected_files[k], "flux")) << actual_files[k].filename();
+    }
 }
 
 class StreamDateTokens : public ::testing::Test {
@@ -259,6 +313,42 @@ TEST_F(StreamDateTokens, StartLabelUsesThePreviousFileAtMidnight) {
     EXPECT_EQ(values, ReadValues(single_files.front(), "flux"));
 }
 
+// A file's last start-labeled record is centered halfway to the next file's
+// first stamp, which here is further away than the spacing inside the file.
+TEST_F(StreamDateTokens, StartLabelCentersTheLastRecordOnTheNextFile) {
+    ASSERT_TRUE(WriteStamps(scratch_ / "daily_20190322.nc", 1, Hours(1, 3, 23)));
+    auto concatenated = Hours(0, 0, 23);
+    const auto day2 = Hours(1, 3, 23);
+    concatenated.insert(concatenated.end(), day2.begin(), day2.end());
+    ASSERT_TRUE(WriteStamps(scratch_ / "all_days.nc", 0, concatenated));
+    // At 23:00 linear weights record 23 by 0.2, not 0.5; at 23:30 nearest picks record 22, not 23.
+    for (const std::string tintalgo : {"linear", "nearest"}) {
+        SCOPED_TRACE(tintalgo);
+        tintalgo_ = tintalgo;
+        const auto templated = Run("start_gap", "daily_%y4%m2%d2.nc", "2019-03-21T22:00:00", "2019-03-22T00:00:00", "", "start");
+        ASSERT_EQ(exit_status_, 0) << Log("start_gap");
+        const auto single = Run("start_gap_single", "all_days.nc", "2019-03-21T22:00:00", "2019-03-22T00:00:00", "", "start");
+        ASSERT_EQ(exit_status_, 0) << Log("start_gap_single");
+        ExpectSameOutputs(templated, single, 4);
+    }
+}
+
+// Likewise a file's first end-labeled record is centered halfway back to the
+// previous file's last stamp.
+TEST_F(StreamDateTokens, EndLabelCentersTheFirstRecordOnThePreviousFile) {
+    ASSERT_TRUE(WriteStamps(scratch_ / "daily_20190321.nc", 0, Hours(0, 0, 20)));
+    auto concatenated = Hours(0, 0, 20);
+    const auto day2 = Hours(1, 0, 23);
+    concatenated.insert(concatenated.end(), day2.begin(), day2.end());
+    ASSERT_TRUE(WriteStamps(scratch_ / "all_days.nc", 0, concatenated));
+    // At 00:00 on the second day the weight is 0.8, not 0.5.
+    const auto templated = Run("end_gap", "daily_%y4%m2%d2.nc", "2019-03-21T23:00:00", "2019-03-22T01:00:00", "", "end");
+    ASSERT_EQ(exit_status_, 0) << Log("end_gap");
+    const auto single = Run("end_gap_single", "all_days.nc", "2019-03-21T23:00:00", "2019-03-22T01:00:00", "", "end");
+    ASSERT_EQ(exit_status_, 0) << Log("end_gap_single");
+    ExpectSameOutputs(templated, single, 4);
+}
+
 TEST_F(StreamDateTokens, SingleRecordDailyFilesMatchConcatenatedAutoLabels) {
     for (int d = 0; d < 3; ++d) ASSERT_TRUE(WriteRecords(scratch_ / ("daily_" + std::string(kDays[d]) + ".nc"), d, 1, 1));
     ASSERT_TRUE(WriteRecords(scratch_ / "all_days.nc", 0, 3, 1));
@@ -278,6 +368,8 @@ TEST_F(StreamDateTokens, SingleRecordDailyFilesMatchConcatenatedAutoLabels) {
     Run("auto_alone", "daily_%y4%m2%d2.nc", "2019-03-23T13:00:00", "2019-03-23T13:30:00", "", "auto");
     ASSERT_EQ(exit_status_, 0) << Log("auto_alone");
     EXPECT_NE(Log("auto_alone").find("no file for 2019-03-24T00:00"), std::string::npos) << Log("auto_alone");
+    // The joined files show the daily spacing, so the lone file is not judged on its own.
+    EXPECT_EQ(Log("auto_alone").find("is neither a recognizable monthly nor daily axis"), std::string::npos) << Log("auto_alone");
     const auto fixed = Run("fixed_auto", "daily_20190323.nc", "2019-03-23T13:00:00", "2019-03-23T13:30:00", "", "auto");
     ASSERT_EQ(exit_status_, 0) << Log("fixed_auto");
     EXPECT_EQ(ReadValues(OutputFiles(scratch_ / "out_auto_alone").front(), "flux"), ReadValues(OutputFiles(fixed).front(), "flux"));
@@ -325,14 +417,14 @@ TEST_F(StreamDateTokens, LocalWeeklyCacheReloadsRecordsOnFileChange) {
     EXPECT_EQ(values, ReadValues(expected_files.front(), "flux"));
 }
 
-TEST_F(StreamDateTokens, MissingNeighbourFailsByNameUnderLimit) {
+TEST_F(StreamDateTokens, MissingNeighborFailsByNameUnderLimit) {
     fs::remove(scratch_ / "daily_20190322.nc");
     Run("limit", "daily_%y4%m2%d2.nc", "2019-03-21T22:00:00", "2019-03-22T00:00:00", "      taxmode: \"limit\"\n");
     EXPECT_NE(exit_status_, 0);
     EXPECT_NE(Log("limit").find("stream 'DAILY': no file for 2019-03-22T00:00 after expanding"), std::string::npos) << Log("limit");
 }
 
-TEST_F(StreamDateTokens, MissingNeighbourHoldsTheLastRecordUnderExtend) {
+TEST_F(StreamDateTokens, MissingNeighborHoldsTheLastRecordUnderExtend) {
     fs::remove(scratch_ / "daily_20190322.nc");
     const fs::path out = Run("extend", "daily_%y4%m2%d2.nc", "2019-03-21T22:00:00", "2019-03-22T00:00:00", "      taxmode: \"extend\"\n");
     const auto files = OutputFiles(out);
@@ -341,6 +433,127 @@ TEST_F(StreamDateTokens, MissingNeighbourHoldsTheLastRecordUnderExtend) {
     EXPECT_NE(Log("extend").find("alone with taxmode 'extend'"), std::string::npos) << Log("extend");
     // The last two steps, 23:00 (record 23 exactly) and 23:30, both read record 23.
     EXPECT_EQ(ReadValues(files[files.size() - 2], "flux"), ReadValues(files.back(), "flux"));
+}
+
+// A lone single record has no interval to cover the simulation time. Linear
+// needs the missing next day to interpolate, so an explicit limit fails;
+// nearest takes the record whose interval, set by the joined days, holds it.
+TEST_F(StreamDateTokens, SingleRecordFailsUnderLimitWithoutTheNeededNeighbor) {
+    for (int d = 0; d < 3; ++d) ASSERT_TRUE(WriteRecords(scratch_ / ("daily_" + std::string(kDays[d]) + ".nc"), d, 1, 1));
+    const std::string limit = "      taxmode: \"limit\"\n";
+    Run("single_limit_joined", "daily_%y4%m2%d2.nc", "2019-03-22T06:00:00", "2019-03-22T06:30:00", limit);
+    EXPECT_EQ(exit_status_, 0) << Log("single_limit_joined");
+    Run("single_limit", "daily_%y4%m2%d2.nc", "2019-03-23T06:00:00", "2019-03-23T06:30:00", limit);
+    EXPECT_NE(exit_status_, 0);
+    EXPECT_NE(Log("single_limit").find("stream 'DAILY': no file for 2019-03-24T00:00 after expanding"), std::string::npos) << Log("single_limit");
+    tintalgo_ = "nearest";
+    Run("single_limit_nearest", "daily_%y4%m2%d2.nc", "2019-03-23T06:00:00", "2019-03-23T06:30:00", limit);
+    EXPECT_EQ(exit_status_, 0) << Log("single_limit_nearest");
+    tintalgo_.clear();
+    // The default taxmode holds the record, like a fixed single-record file.
+    Run("single_cycle", "daily_%y4%m2%d2.nc", "2019-03-23T06:00:00", "2019-03-23T06:30:00");
+    EXPECT_EQ(exit_status_, 0) << Log("single_cycle");
+}
+
+// With nearest, limit runs on exactly the files whose days the run spans: the
+// first and last days are covered by their own records, with no neighbor
+// needed and nothing to warn about.
+TEST_F(StreamDateTokens, NearestUnderLimitNeedsOnlyTheRunsDays) {
+    for (int d = 0; d < 3; ++d) ASSERT_TRUE(WriteRecords(scratch_ / ("daily_" + std::string(kDays[d]) + ".nc"), d, 1, 1));
+    const std::string limit = "      taxmode: \"limit\"\n";
+    tintalgo_ = "nearest";
+    const auto actual = Run("first_day", "daily_%y4%m2%d2.nc", "2019-03-21T06:00:00", "2019-03-21T07:00:00", limit, "auto");
+    ASSERT_EQ(exit_status_, 0) << Log("first_day");
+    EXPECT_EQ(Log("first_day").find("no file for"), std::string::npos) << Log("first_day");
+    const auto expected = Run("first_day_fixed", "daily_20190321.nc", "2019-03-21T06:00:00", "2019-03-21T07:00:00", "", "auto");
+    ASSERT_EQ(exit_status_, 0) << Log("first_day_fixed");
+    ExpectSameOutputs(actual, expected, 2);
+
+    Run("last_day", "daily_%y4%m2%d2.nc", "2019-03-23T23:00:00", "2019-03-24T00:00:00", limit, "auto");
+    ASSERT_EQ(exit_status_, 0) << Log("last_day");
+    EXPECT_EQ(Log("last_day").find("no file for"), std::string::npos) << Log("last_day");
+    // The next day has no file at all.
+    Run("past_last_day", "daily_%y4%m2%d2.nc", "2019-03-23T23:30:00", "2019-03-24T00:30:00", limit, "auto");
+    EXPECT_NE(exit_status_, 0);
+    EXPECT_NE(Log("past_last_day").find("no file for 2019-03-24T00:00"), std::string::npos) << Log("past_last_day");
+
+    // Linear has no record before the first day's center, so limit stops at the missing previous day.
+    tintalgo_ = "linear";
+    Run("first_day_linear", "daily_%y4%m2%d2.nc", "2019-03-21T06:00:00", "2019-03-21T07:00:00", limit, "auto");
+    EXPECT_NE(exit_status_, 0);
+    EXPECT_NE(Log("first_day_linear").find("no file for 2019-03-20T00:00"), std::string::npos) << Log("first_day_linear");
+}
+
+// The current day's file is there, but 23:30 lies past its last hourly
+// record's interval, so nearest needs the missing next day and limit names it.
+TEST_F(StreamDateTokens, NearestUnderLimitNamesAMissingNeighborItNeeds) {
+    fs::remove(scratch_ / "daily_20190322.nc");
+    tintalgo_ = "nearest";
+    Run("needed_neighbor", "daily_%y4%m2%d2.nc", "2019-03-21T23:00:00", "2019-03-22T00:00:00", "      taxmode: \"limit\"\n");
+    EXPECT_NE(exit_status_, 0);
+    const std::string log = Log("needed_neighbor");
+    EXPECT_NE(log.find("no file for 2019-03-22T00:00"), std::string::npos) << log;
+    EXPECT_NE(log.find("which taxmode 'limit' needs to cover this time"), std::string::npos) << log;
+}
+
+// Joined files are not a cycle. In the first hours of March the joined
+// March/April files hold the time in March's record, as the concatenated file
+// does; cycling them would wrap to a seam and pick April.
+TEST_F(StreamDateTokens, JoinedMonthlyFilesAreNotCycled) {
+    // Single month-start records, hours from 2019-03-21: Feb 1, Mar 1, Apr 1.
+    const std::vector<std::pair<std::string, int>> months = {{"201902", -1152}, {"201903", -480}, {"201904", 264}};
+    std::vector<Stamp> all;
+    for (const auto& [month, hour] : months) {
+        ASSERT_TRUE(WriteStamps(scratch_ / ("monthly_" + month + ".nc"), 0, {{0, hour}}));
+        all.push_back({0, hour});
+    }
+    ASSERT_TRUE(WriteStamps(scratch_ / "all_months.nc", 0, all));
+    tintalgo_ = "nearest";
+    const auto templated = Run("monthly_templated", "monthly_%y4%m2.nc", "2019-03-01T03:00:00", "2019-03-01T04:00:00", "", "auto");
+    ASSERT_EQ(exit_status_, 0) << Log("monthly_templated");
+    const auto single = Run("monthly_single", "all_months.nc", "2019-03-01T03:00:00", "2019-03-01T04:00:00", "", "auto");
+    ASSERT_EQ(exit_status_, 0) << Log("monthly_single");
+    ExpectSameOutputs(templated, single, 2);
+}
+
+// Linear never extrapolates, so under limit a lone record resolves only at its
+// center, whether named directly or through a pattern; nearest holds the
+// record inside its bounds, or at any time if the interval is unknown.
+TEST_F(StreamDateTokens, LoneSingleRecordUnderLimit) {
+    fs::create_directories(scratch_ / "alone");
+    const std::string limit = "      taxmode: \"limit\"\n";
+    const std::string pattern = "alone/daily_%y4%m2%d2.nc";
+    const std::string file = "alone/daily_20190322.nc";
+    for (const bool bounded : {false, true}) {
+        SCOPED_TRACE(bounded);
+        const std::vector<double> bounds = bounded ? std::vector<double>{0.0, 18.0} : std::vector<double>{};
+        ASSERT_TRUE(WriteStamps(scratch_ / file, 1, {{1, 9}}, bounds));
+        tintalgo_ = "linear";
+        Run("lone_linear_templated", pattern, "2019-03-22T06:00:00", "2019-03-22T06:30:00", limit, "auto");
+        EXPECT_NE(exit_status_, 0);
+        EXPECT_NE(Log("lone_linear_templated").find("no file for 2019-03-21T00:00"), std::string::npos) << Log("lone_linear_templated");
+        Run("lone_linear_fixed", file, "2019-03-22T06:00:00", "2019-03-22T06:30:00", limit, "auto");
+        EXPECT_NE(exit_status_, 0);
+        EXPECT_NE(Log("lone_linear_fixed").find("A single record cannot be interpolated"), std::string::npos) << Log("lone_linear_fixed");
+        Run("lone_linear_at_center", pattern, "2019-03-22T09:00:00", "2019-03-22T09:30:00", limit, "auto");
+        ASSERT_EQ(exit_status_, 0) << Log("lone_linear_at_center");
+        EXPECT_EQ(Log("lone_linear_at_center").find("no file for"), std::string::npos) << Log("lone_linear_at_center");
+
+        tintalgo_ = "nearest";
+        const auto templated = Run("lone_nearest_templated", pattern, "2019-03-22T06:00:00", "2019-03-22T06:30:00", limit, "auto");
+        ASSERT_EQ(exit_status_, 0) << Log("lone_nearest_templated");
+        const auto fixed = Run("lone_nearest_fixed", file, "2019-03-22T06:00:00", "2019-03-22T06:30:00", limit, "auto");
+        ASSERT_EQ(exit_status_, 0) << Log("lone_nearest_fixed");
+        ExpectSameOutputs(templated, fixed, 1);
+    }
+
+    Run("bounded_nearest_edge_templated", pattern, "2019-03-22T18:00:00", "2019-03-22T18:30:00", limit, "auto");
+    EXPECT_NE(exit_status_, 0);
+    EXPECT_NE(Log("bounded_nearest_edge_templated").find("which taxmode 'limit' needs to cover this time"), std::string::npos)
+        << Log("bounded_nearest_edge_templated");
+    Run("bounded_nearest_edge_fixed", file, "2019-03-22T18:00:00", "2019-03-22T18:30:00", limit, "auto");
+    EXPECT_NE(exit_status_, 0);
+    EXPECT_NE(Log("bounded_nearest_edge_fixed").find("is outside the coverage"), std::string::npos) << Log("bounded_nearest_edge_fixed");
 }
 
 TEST_F(StreamDateTokens, MissingCurrentFileAlwaysFails) {
